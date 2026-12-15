@@ -4,7 +4,9 @@ use aunsorm_cli::receive_outbox::{self, OutboxContext, OutboxKey, MAX_ENVELOPE_B
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use clap::Subcommand;
 use rand_core::RngCore as _;
-use rustix::fs::{openat, Mode, OFlags};
+use rustix::fs::{
+    openat, renameat, renameat_with, statat, unlinkat, AtFlags, FileType, Mode, OFlags, RenameFlags,
+};
 use std::os::unix::fs::DirBuilderExt as _;
 use subtle::ConstantTimeEq as _;
 use zeroize::ZeroizeOnDrop;
@@ -137,7 +139,7 @@ fn read_record(
 }
 
 fn store_record(
-    path: &Path,
+    directory: &File,
     key: &OutboxKey,
     context: OutboxContext,
     record: &Record,
@@ -145,7 +147,58 @@ fn store_record(
 ) -> CliResult<()> {
     let bytes = Zeroizing::new(serde_json::to_vec(record)?);
     let sealed = receive_outbox::seal(key, context, &bytes).map_err(|_| key_error())?;
-    ratchet_snapshot::write_encrypted(path, &sealed, mode)
+    publish_record(directory, &sealed, mode)
+}
+
+/// Publish in the same opened directory whose lock guards the record read.
+fn publish_record(directory: &File, sealed: &[u8], mode: SnapshotWrite) -> CliResult<()> {
+    if matches!(mode, SnapshotWrite::Replace) {
+        let meta = statat(directory, STATE, AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)?;
+        if FileType::from_raw_mode(meta.st_mode) != FileType::RegularFile
+            || meta.st_uid != rustix::process::geteuid().as_raw()
+            || meta.st_nlink != 1
+            || meta.st_mode & 0o077 != 0
+        {
+            return Err(reject(
+                "receive outbox requires a private owner-controlled regular file",
+            ));
+        }
+    }
+    let mut suffix = [0_u8; 16];
+    aunsorm_core::AunsormNativeRng::new()
+        .try_fill_bytes(&mut suffix)
+        .map_err(|_| reject("receive outbox temporary name randomness unavailable"))?;
+    let name = format!(".outbox-{}.tmp", hex::encode(suffix));
+    let fd = openat(
+        directory,
+        name.as_str(),
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::RUSR | Mode::WUSR,
+    )
+    .map_err(io::Error::from)?;
+    let mut file = File::from(fd);
+    let result = (|| -> io::Result<()> {
+        file.write_all(sealed)?;
+        file.sync_all()?;
+        match mode {
+            SnapshotWrite::Create => renameat_with(
+                directory,
+                name.as_str(),
+                directory,
+                STATE,
+                RenameFlags::NOREPLACE,
+            ),
+            SnapshotWrite::Replace => renameat(directory, name.as_str(), directory, STATE),
+        }
+        .map_err(io::Error::from)
+    })();
+    if let Err(error) = result {
+        let _ = unlinkat(directory, name.as_str(), AtFlags::empty());
+        return Err(error.into());
+    }
+    directory
+        .sync_all()
+        .map_err(CliError::SnapshotDurabilityUnconfirmed)
 }
 
 fn open_fresh_directory(path: &Path) -> CliResult<(LockedDirectory, File)> {
@@ -201,11 +254,14 @@ pub fn run_durable(args: &DurableArgs, strict: bool) -> CliResult<()> {
             "receive outbox requires an owner-controlled directory",
         ));
     }
-    let path = dir.path.join(STATE);
-    if ratchet_snapshot::exists(&dir.state_path())? {
-        return Err(reject(
-            "use a new outbox directory and a freshly provisioned session",
-        ));
+    match statat(&dir.lock, super::FILE_NAME, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => {
+            return Err(reject(
+                "use a new outbox directory and a freshly provisioned session",
+            ));
+        }
+        Err(rustix::io::Errno::NOENT) => (),
+        Err(error) => return Err(io::Error::from(error).into()),
     }
     let storage = read_external_storage_key(&args.storage_key_file, &dir.path)?;
     let key = OutboxKey::from_storage_key(&storage).map_err(|_| key_error())?;
@@ -231,7 +287,7 @@ pub fn run_durable(args: &DurableArgs, strict: bool) -> CliResult<()> {
                 digest,
             };
             let (record, mode, receipt) = stage(stage_args, current, session, &storage)?;
-            store_record(&path, &key, context, &record, mode)?;
+            store_record(&dir.lock, &key, context, &record, mode)?;
             if let Some(anchor) = new_directory_parent {
                 anchor
                     .sync_all()
@@ -263,13 +319,13 @@ pub fn run_durable(args: &DurableArgs, strict: bool) -> CliResult<()> {
             }
             record.pending = None;
             record.last_ack = Some(receipt);
-            store_record(&path, &key, context, &record, SnapshotWrite::Replace)?;
+            store_record(&dir.lock, &key, context, &record, SnapshotWrite::Replace)?;
         }
         Action::RotateStorageKey {
             new_storage_key_file,
         } => {
             rotate(
-                &path,
+                &dir.lock,
                 &dir.path,
                 new_storage_key_file,
                 &storage,
@@ -387,7 +443,7 @@ fn verify_delivery(path: &Path, checkpoint: &Path, expected: &[u8]) -> CliResult
 }
 
 fn rotate(
-    path: &Path,
+    lock: &File,
     directory: &Path,
     new_key_file: &Path,
     storage: &[u8; 32],
@@ -402,7 +458,7 @@ fn rotate(
         ));
     }
     let key = OutboxKey::from_storage_key(&replacement).map_err(|_| key_error())?;
-    store_record(path, &key, context, &record, SnapshotWrite::Replace)
+    store_record(lock, &key, context, &record, SnapshotWrite::Replace)
 }
 
 fn stage(
@@ -480,4 +536,34 @@ fn parse_receipt(s: &str) -> CliResult<Receipt> {
     let mut receipt = [0_u8; 16];
     hex::decode_to_slice(s, &mut receipt).map_err(|_| reject("invalid delivery receipt"))?;
     Ok(receipt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publication_preserves_exclusive_create_and_atomic_replacement() {
+        let temp = tempfile::tempdir().expect("test directory");
+        let path = temp.path().join("outbox");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .expect("private outbox");
+        let directory = LockedDirectory::open(&path).expect("lock private outbox");
+        let state = path.join(STATE);
+        publish_record(&directory.lock, b"first", SnapshotWrite::Create).expect("publish");
+        assert!(matches!(
+            publish_record(&directory.lock, b"other", SnapshotWrite::Create),
+            Err(CliError::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists
+        ));
+        assert_eq!(fs::read(&state).expect("first value"), b"first");
+        publish_record(&directory.lock, b"second", SnapshotWrite::Replace).expect("replace");
+        assert_eq!(fs::read(&state).expect("second value"), b"second");
+        assert_eq!(
+            fs::metadata(state).expect("private mode").mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read_dir(path).expect("list private outbox").count(), 1);
+    }
 }
