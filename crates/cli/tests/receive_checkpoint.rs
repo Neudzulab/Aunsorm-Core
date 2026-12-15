@@ -321,6 +321,34 @@ fn receive_checkpoint_durable_delivery_can_reopen_deliver_and_ack() {
         .failure()
         .stdout(predicate::str::is_empty());
     assert_eq!(fs::read(&delivered).expect("unchanged payload"), content);
+    let verify = |receipt: &str, output: &str| {
+        let mut cmd = make(new_storage.path());
+        cmd.args(["verify-delivery", "--receipt", receipt, "--output", output]);
+        cmd
+    };
+    verify(id, "delivered")
+        .assert()
+        .success()
+        .stdout(predicate::str::is_empty());
+    verify(wrong_receipt, "delivered")
+        .assert()
+        .failure()
+        .stdout(predicate::str::is_empty());
+    let mut different = NamedTempFile::new_in(dir).expect("other private delivery");
+    let unrelated = vec![b'x'; content.len()];
+    different.write_all(&unrelated).expect("synthetic payload");
+    verify(id, different.path().to_str().expect("fixture path"))
+        .assert()
+        .failure()
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains(
+            "does not match the pending receipt",
+        ));
+    assert_eq!(
+        fs::read(different.path()).expect("different payload"),
+        unrelated
+    );
+
     make(new_storage.path())
         .arg("status")
         .assert()
@@ -339,6 +367,11 @@ fn receive_checkpoint_durable_delivery_can_reopen_deliver_and_ack() {
         .assert()
         .success()
         .stdout(predicate::str::is_empty());
+    verify(id, "delivered")
+        .assert()
+        .failure()
+        .stdout(predicate::str::is_empty());
+    assert_eq!(fs::read(delivered).expect("untouched plaintext"), content);
 }
 
 #[test]
