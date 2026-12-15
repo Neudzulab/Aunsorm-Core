@@ -235,6 +235,26 @@ fn receive_checkpoint_durable_delivery_can_reopen_deliver_and_ack() {
     let before = fs::read(&file).expect("staged encryption");
     assert!(before.starts_with(b"ARDO\x01"));
     assert!(!before.windows(content.len()).any(|bytes| bytes == content));
+    fs::set_permissions(&file, Permissions::from_mode(0o640)).expect("fixture file mode");
+    make(storage.path())
+        .arg("status")
+        .assert()
+        .failure()
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains(
+            "private owner-controlled regular file",
+        ));
+    fs::set_permissions(&file, Permissions::from_mode(0o600)).expect("restore fixture mode");
+    assert_eq!(
+        before,
+        fs::read(&file).expect("rejected read did not write")
+    );
+    make(storage.path())
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(format!("{id}\n"));
+
     make(storage.path())
         .args(["rotate-storage-key", "--new-storage-key-file"])
         .arg(storage.path())

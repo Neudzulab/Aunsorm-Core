@@ -56,7 +56,7 @@ pub struct ReceiveArgs {
 struct LockedDirectory {
     path: PathBuf,
     // Linux flock follows the open directory, not the replaceable state file.
-    _lock: File,
+    lock: File,
 }
 
 impl LockedDirectory {
@@ -74,7 +74,7 @@ impl LockedDirectory {
             ));
         }
         lock.try_lock().map_err(io::Error::from)?;
-        Ok(Self { path, _lock: lock })
+        Ok(Self { path, lock })
     }
 
     fn state_path(&self) -> PathBuf {
