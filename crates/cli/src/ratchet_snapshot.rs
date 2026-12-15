@@ -91,15 +91,6 @@ pub fn write<T: Serialize>(path: &Path, value: &T, mode: SnapshotWrite) -> CliRe
     })
 }
 
-#[cfg(all(target_os = "linux", feature = "experimental-receive-checkpoint"))]
-pub fn write_encrypted(path: &Path, bytes: &[u8], mode: SnapshotWrite) -> CliResult<()> {
-    use std::io::Write as _;
-    write_with(path, mode, |file| {
-        file.write_all(bytes)?;
-        Ok(())
-    })
-}
-
 fn write_with(
     path: &Path,
     mode: SnapshotWrite,
