@@ -1,30 +1,43 @@
 # Aunsorm Core
 
-Aunsorm's Rust security and communication workspace. This repository starts
-from a reviewed source snapshot with a fresh Git history. The public
-[Aunsorm Security Platform repository](https://github.com/Neudzulab/Aunsorm-Security-Platform)
-retains the development history and earlier releases. No legacy release or
-package identifier is reassigned here.
+**A Rust toolkit for encrypted packets, key management, and authentication, with opt-in post-quantum cryptography.** Start with the command-line tool to try packet encryption on your own machine, use the Rust crates in an application, or run the HTTP components if you need services rather than a library.
 
-## Build and test
+> **Development status:** The public main branch builds and is tested in CI. There is no Aunsorm 1.0 release or production security certification. Experimental features are off by default.
 
-Use Rust 1.89 or newer:
+## What you can use
+
+| If you need to… | Start here |
+| --- | --- |
+| Encrypt or decrypt a file locally, inspect available PQ algorithms, or work with JWTs | [Command-line tool](crates/cli/README.md) |
+| Add authenticated packet encryption to a Rust application | [Packet library](crates/packet/README.md) and [cryptographic core](crates/core/README.md) |
+| Sign and verify JWTs, publish verification keys, or issue certificates | [JWT](crates/jwt/README.md), [X.509](crates/x509/README.md), and [ACME](crates/acme/README.md) |
+| Evaluate key storage and wrapping, or integrate over HTTP | [Key management](crates/kms/README.md), [server](crates/server/README.md), and [OpenAPI contracts](openapi/README.md) |
+
+## Try it locally
+
+You need Git, Rust 1.89 or newer, and a native build toolchain. These commands run from the repository root and don't start a server:
 
 ```sh
-cargo build --workspace --locked
-cargo test --workspace --locked
+git clone https://github.com/Neudzulab/Aunsorm-Core.git
+cd Aunsorm-Core
+cargo run --locked -p aunsorm-cli -- --help
+cargo run --locked -p aunsorm-cli -- pq status
+cargo test --locked -p aunsorm-packet --lib
 ```
 
-Package-specific command and configuration details are in the crate READMEs,
-including the [CLI](crates/cli/README.md), [packet library](crates/packet/README.md)
-and [server](crates/server/README.md).
+Follow the [CLI encryption and decryption example](crates/cli/README.md#kullan%C4%B1m) to try a file round-trip. Use disposable data first and keep passwords out of command arguments. `pq status` reports what this build provides; it does not show that a connection or application is post-quantum protected. To compile all workspace packages, run `cargo build --workspace --locked`.
 
-Experimental post-quantum packet and receiver profiles are opt-in. They do
-not establish production readiness, independent backup freshness, or
-post-quantum protection for every session. This snapshot is not a 1.0 release.
+## Security boundaries
 
-## License and security
+- **Packet encryption:** The packet library supports AES-GCM and ChaCha20-Poly1305. Signed JWTs authenticate claims; they do not encrypt them. The old JWE path was retired.
+- **Post-quantum:** An explicit, experimental Rust API uses ML-KEM-768 or ML-KEM-1024 in one-shot packet encryption. ML-KEM is a key-establishment mechanism. Existing session commands do not negotiate an authenticated PQ session; they reject `--require-pq-bootstrap` rather than falling back. See the [packet](crates/packet/README.md) and [PQC](crates/pqc/README.md) crates for build profiles.
+- **Session storage:** The opt-in Linux encrypted receive outbox supports recoverable delivery and a separate acknowledgment. This does not encrypt legacy state files or establish that a restored backup is current. A deliver-to-file destination contains plaintext and requires its own protection.
+- **Integration:** This is a toolkit, not an end-to-end messaging service. An application must independently establish peer identity, key custody and the protocol it uses before making any end-to-end or PQ security claim.
 
-[Apache License 2.0](LICENSE) applies as specified by the project. Existing
-copyright and third-party notices are retained. See [SECURITY.md](SECURITY.md)
-for private reporting and the [earlier release history](https://github.com/Neudzulab/Aunsorm-Security-Platform/releases).
+See [GitHub Actions](https://github.com/Neudzulab/Aunsorm-Core/actions) for build and test evidence and [SECURITY.md](SECURITY.md) for private security reporting.
+
+## Repository and license
+
+Aunsorm Core is the new public source repository. [Aunsorm Security Platform](https://github.com/Neudzulab/Aunsorm-Security-Platform) keeps the earlier Git history and [previous releases](https://github.com/Neudzulab/Aunsorm-Security-Platform/releases). Existing installation and dependency URLs have not been redirected by this change. The code remains under the [Apache License 2.0](LICENSE).
+
+**Türkçe özet:** Aunsorm Core, dosya ve veri paketlerini şifrelemek, anahtarları yönetmek ve JWT/sertifika işlemleri yapmak için kullanılan Rust araç takımıdır. Yukarıdaki komutlarla sunucu kurmadan başlayabilirsin. ML-KEM desteği deneysel ve isteğe bağlıdır; mevcut oturumları kendiliğinden post-kuantum korumalı yapmaz.
