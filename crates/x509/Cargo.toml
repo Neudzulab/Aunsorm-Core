@@ -1,0 +1,37 @@
+[package]
+name = "aunsorm-x509"
+version = "0.5.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Ed25519 and RSA X.509 utilities with calibration bindings for Aunsorm"
+rust-version.workspace = true
+readme = "README.md"
+authors = ["Aunsorm Authors <security@aunsorm.dev>"]
+repository = "https://github.com/Neudzulab/Aunsorm-Security-Platform"
+homepage = "https://github.com/Neudzulab/Aunsorm-Security-Platform"
+keywords = ["x509", "certificate", "tls", "ed25519", "cryptography"]
+categories = ["cryptography", "authentication"]
+
+[dependencies]
+thiserror = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+serde_yaml = { package = "serde_yaml_ng", version = "0.10" }
+base64 = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+aunsorm-core = { path = "../core", version = "0.5" }
+rcgen = { version = "0.14", default-features = true, features = ["x509-parser"] }
+time = { version = "0.3", features = ["formatting"] }
+x509-parser = { version = "0.18", features = ["verify"] }
+pem = "3"
+ring = { workspace = true }
+rsa = { workspace = true }
+rand_core = { workspace = true }
+hkdf = "0.12"
+once_cell = "1"
+ed25519-dalek = { version = "~2.1", default-features = false, features = ["std", "pkcs8", "rand_core"] }
+[features]
+default = []
+
+[dev-dependencies]

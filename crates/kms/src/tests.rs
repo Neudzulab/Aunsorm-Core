@@ -1,0 +1,1246 @@
+use std::io::Write;
+use std::path::Path;
+
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
+use ed25519_dalek::Signer as _;
+use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
+use tempfile::NamedTempFile;
+use time::OffsetDateTime;
+
+use crate::local::LocalBackend;
+use crate::util::compute_kid;
+#[cfg(feature = "kms-azure")]
+use crate::{AzureBackendConfig, AzureKeyConfig};
+use crate::{BackendKind, BackendLocator, KeyDescriptor, KmsClient, KmsConfig};
+use crate::{BackupMetadata, EncryptedBackup};
+#[cfg(feature = "kms-gcp")]
+use crate::{GcpBackendConfig, GcpKeyConfig};
+#[cfg(feature = "kms-pkcs11")]
+use crate::{Pkcs11BackendConfig, Pkcs11KeyConfig};
+#[cfg(any(feature = "kms-gcp", feature = "kms-azure"))]
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
+#[cfg(any(feature = "kms-gcp", feature = "kms-azure"))]
+use std::thread;
+#[cfg(any(feature = "kms-gcp", feature = "kms-azure"))]
+use tiny_http::{Header, Method, Response, Server};
+
+#[cfg(any(feature = "kms-gcp", feature = "kms-azure", feature = "kms-pkcs11"))]
+fn empty_config() -> KmsConfig {
+    KmsConfig {
+        strict: false,
+        allow_fallback: false,
+        local_store: None,
+        #[cfg(feature = "kms-gcp")]
+        gcp: None,
+        #[cfg(feature = "kms-azure")]
+        azure: None,
+        #[cfg(feature = "kms-pkcs11")]
+        pkcs11: None,
+    }
+}
+
+struct LocalStoreFixture {
+    file: NamedTempFile,
+    key_b64: String,
+    expected_kid: String,
+}
+
+impl LocalStoreFixture {
+    fn path(&self) -> &Path {
+        self.file.path()
+    }
+
+    fn install_env(&self) {
+        std::env::set_var("AUNSORM_KMS_LOCAL_STORE_KEY", &self.key_b64);
+    }
+}
+
+fn write_local_store() -> LocalStoreFixture {
+    let mut file = NamedTempFile::new().expect("tempfile");
+    let signing_seed = [42u8; 32];
+    let wrap_seed = [7u8; 32];
+    let signing_key = SigningKey::from_bytes(&signing_seed);
+    let verifying = VerifyingKey::from(&signing_key);
+    let expected_kid = compute_kid(&verifying.to_bytes());
+    let created_at = OffsetDateTime::from_unix_timestamp(1).expect("timestamp");
+    let document = serde_json::json!({
+        "version": 2,
+        "keys": [
+            {
+                "id": "jwt-sign",
+                "purpose": "ed25519-sign",
+                "material": STANDARD.encode(signing_seed),
+                "kid": expected_kid,
+                "public_key": STANDARD.encode(verifying.to_bytes()),
+                "metadata": {
+                    "created_at": created_at
+                        .format(&time::format_description::well_known::Rfc3339)
+                        .expect("format timestamp"),
+                },
+            },
+            {
+                "id": "wrap",
+                "purpose": "aes256-wrap",
+                "material": STANDARD.encode(wrap_seed),
+            }
+        ]
+    });
+    let plaintext = serde_json::to_vec(&document).expect("local json");
+    let encryption_key = [9u8; 32];
+    let metadata = BackupMetadata::new(
+        OffsetDateTime::from_unix_timestamp(10).expect("metadata timestamp"),
+        vec!["jwt-sign".to_string(), "wrap".to_string()],
+        2,
+    );
+    let backup = EncryptedBackup::seal(&plaintext, &encryption_key, metadata).expect("seal");
+    let bytes = backup.to_bytes().expect("serialise backup");
+    file.write_all(&bytes).expect("write backup");
+    file.flush().expect("flush backup");
+    let key_b64 = STANDARD.encode(encryption_key);
+
+    let backend = LocalBackend::from_encrypted_bytes(&bytes, &encryption_key).expect("backend");
+    let _ = backend.store_version();
+    let _ = backend.key_kids("jwt-sign").expect("key ids");
+    let _ = backend
+        .rotation_policy("jwt-sign")
+        .expect("rotation policy");
+    let _ = backend.create_backup(&encryption_key).expect("backup");
+
+    LocalStoreFixture {
+        file,
+        key_b64,
+        expected_kid,
+    }
+}
+
+#[test]
+fn local_sign_roundtrip() {
+    let store = write_local_store();
+    store.install_env();
+    let config = KmsConfig::local_only(store.path()).expect("config");
+    let client = KmsClient::from_config(config).expect("client");
+    let descriptor = KeyDescriptor::new(BackendLocator::new(BackendKind::Local, "jwt-sign"));
+    assert_eq!(
+        client.key_kid(&descriptor).expect("kid"),
+        store.expected_kid
+    );
+    let message = b"aunsorm";
+    let signature = client.sign_ed25519(&descriptor, message).expect("sign");
+    assert_eq!(signature.len(), 64);
+    let public = client.public_ed25519(&descriptor).expect("public");
+    let verifying = VerifyingKey::from_bytes(&public.try_into().expect("len")).expect("verify");
+    let sig_bytes: [u8; 64] = signature.as_slice().try_into().expect("sig");
+    let sig = Signature::from_bytes(&sig_bytes);
+    verifying.verify_strict(message, &sig).expect("valid");
+}
+
+#[test]
+fn wrap_and_unwrap_roundtrip() {
+    let store = write_local_store();
+    store.install_env();
+    let config = KmsConfig::local_only(store.path()).expect("config");
+    let client = KmsClient::from_config(config).expect("client");
+    let locator = BackendLocator::new(BackendKind::Local, "wrap");
+    let plaintext = b"top-secret";
+    let wrapped = client.wrap_key(&locator, plaintext, b"aad").expect("wrap");
+    assert!(wrapped.len() > plaintext.len());
+    let unwrapped = client
+        .unwrap_key(&locator, &wrapped, b"aad")
+        .expect("unwrap");
+    assert_eq!(unwrapped, plaintext);
+}
+
+#[test]
+fn fallback_respects_strict_mode() {
+    let store = write_local_store();
+    store.install_env();
+    let base_config = KmsConfig::local_only(store.path()).expect("config");
+    let descriptor = KeyDescriptor::new(BackendLocator::new(BackendKind::Gcp, "projects/demo"))
+        .with_fallback(BackendLocator::new(BackendKind::Local, "jwt-sign"));
+    let message = b"ratchet";
+
+    // Varsayılan yapılandırmada fallback devre dışıdır.
+    let default_client = KmsClient::from_config(base_config.clone()).expect("client");
+    let err = default_client
+        .sign_ed25519(&descriptor, message)
+        .unwrap_err();
+    assert!(matches!(err, crate::KmsError::BackendNotConfigured { .. }));
+
+    // Fallback yalnızca açıkça etkinleştirildiğinde başarılı olur.
+    let fallback_config = base_config.with_fallback(true);
+    let fallback_client = KmsClient::from_config(fallback_config.clone()).expect("client");
+    let signature = fallback_client
+        .sign_ed25519(&descriptor, message)
+        .expect("fallback sign");
+    assert_eq!(signature.len(), 64);
+
+    // strict kip fallback'ı reddeder
+    let strict_client =
+        KmsClient::from_config(fallback_config.clone().with_strict(true)).expect("strict");
+    let err = strict_client
+        .sign_ed25519(&descriptor, message)
+        .unwrap_err();
+    assert!(matches!(err, crate::KmsError::StrictFallback { .. }));
+
+    // fallback kapatıldığında ilk hata döner
+    let no_fallback_client =
+        KmsClient::from_config(fallback_config.with_fallback(false)).expect("nofallback");
+    let err = no_fallback_client
+        .sign_ed25519(&descriptor, message)
+        .unwrap_err();
+    assert!(matches!(err, crate::KmsError::BackendNotConfigured { .. }));
+}
+
+#[test]
+fn fallback_when_primary_key_missing() {
+    let store = write_local_store();
+    store.install_env();
+    let config = KmsConfig::local_only(store.path())
+        .expect("config")
+        .with_fallback(true);
+    let client = KmsClient::from_config(config).expect("client");
+    let descriptor = KeyDescriptor::new(BackendLocator::new(BackendKind::Local, "missing"))
+        .with_fallback(BackendLocator::new(BackendKind::Local, "jwt-sign"));
+    let signature = client
+        .sign_ed25519(&descriptor, b"fallback")
+        .expect("fallback sign");
+    assert_eq!(signature.len(), 64);
+}
+
+#[cfg(feature = "kms-gcp")]
+#[test]
+fn gcp_remote_sign_and_public_with_retry() {
+    use serde_json::json;
+
+    let signing = SigningKey::from_bytes(&[5u8; 32]);
+    let verifying = VerifyingKey::from(&signing);
+    let verifying_bytes = verifying.to_bytes();
+    let verifying_array: [u8; 32] = verifying_bytes
+        .as_slice()
+        .try_into()
+        .expect("verifying len");
+    let kid = compute_kid(&verifying_array);
+    let server = Server::http(("127.0.0.1", 0)).expect("server");
+    let base_url = format!("http://{}", server.server_addr());
+    let get_attempts = Arc::new(AtomicUsize::new(0));
+    let total = Arc::new(AtomicUsize::new(0));
+    let get_attempts_thread = Arc::clone(&get_attempts);
+    let total_thread = Arc::clone(&total);
+    let verifying_vec = verifying_bytes.to_vec();
+    let verifying_vec_thread = verifying_vec.clone();
+    let kid_thread = kid.clone();
+    let signing_thread = signing;
+    let handle = thread::spawn(move || {
+        for mut request in server.incoming_requests() {
+            let url = request.url().to_string();
+            let method = request.method().clone();
+            if method == Method::Get
+                && url
+                    == "/v1/projects/demo/locations/global/keyRings/ring/cryptoKeys/key/cryptoKeyVersions/1"
+            {
+                let attempt = get_attempts_thread.fetch_add(1, Ordering::SeqCst);
+                if attempt == 0 {
+                    let response = Response::from_string("temporary error").with_status_code(500);
+                    request.respond(response).expect("respond");
+                } else {
+                    let body = json!({
+                        "public_key": STANDARD.encode(&verifying_vec_thread),
+                        "kid": kid_thread.clone(),
+                    });
+                    let mut response = Response::from_string(body.to_string());
+                    response
+                        .add_header(Header::from_bytes("content-type", "application/json").unwrap());
+                    request.respond(response).expect("respond");
+                }
+            } else if method == Method::Post
+                && url
+                    == "/v1/projects/demo/locations/global/keyRings/ring/cryptoKeys/key/cryptoKeyVersions/1:signEd25519"
+            {
+                let mut buf = String::new();
+                let mut reader = request.as_reader();
+                std::io::Read::read_to_string(&mut reader, &mut buf).expect("read body");
+                let payload: serde_json::Value = serde_json::from_str(&buf).expect("json");
+                let message_b64 = payload
+                    .get("message")
+                    .and_then(|value| value.as_str())
+                    .expect("message field");
+                let message = STANDARD.decode(message_b64.as_bytes()).expect("decode message");
+                let signature = signing_thread.sign(&message);
+                let body = json!({
+                    "signature": STANDARD.encode(signature.to_bytes()),
+                    "public_key": STANDARD.encode(&verifying_vec_thread),
+                    "kid": kid_thread.clone(),
+                });
+                let mut response = Response::from_string(body.to_string());
+                response
+                    .add_header(Header::from_bytes("content-type", "application/json").unwrap());
+                request.respond(response).expect("respond");
+            } else {
+                let response = Response::from_string("not found").with_status_code(404);
+                request.respond(response).expect("respond");
+            }
+            let served_requests = total_thread.fetch_add(1, Ordering::SeqCst) + 1;
+            if served_requests >= 3 {
+                break;
+            }
+        }
+    });
+
+    let resource =
+        "projects/demo/locations/global/keyRings/ring/cryptoKeys/key/cryptoKeyVersions/1";
+    let gcp_config = GcpBackendConfig {
+        base_url,
+        access_token: None,
+        max_retries: 2,
+        retry_backoff_ms: 1,
+        keys: vec![GcpKeyConfig {
+            key_id: "gcp-key".into(),
+            resource: Some(resource.into()),
+            public_key: None,
+            kid: None,
+        }],
+    };
+
+    let mut config = empty_config();
+    config.gcp = Some(gcp_config);
+    let client = KmsClient::from_config(config).expect("client");
+    let descriptor = KeyDescriptor::new(BackendLocator::new(BackendKind::Gcp, "gcp-key"));
+
+    let public = client.public_ed25519(&descriptor).expect("public");
+    assert_eq!(public, verifying_vec);
+
+    let signature = client.sign_ed25519(&descriptor, b"payload").expect("sign");
+    assert_eq!(signature.len(), 64);
+
+    let kid_value = client.key_kid(&descriptor).expect("kid");
+    assert_eq!(kid_value, kid);
+
+    handle.join().expect("join");
+}
+
+#[cfg(feature = "kms-azure")]
+#[test]
+fn azure_local_fallback_uses_private_key() {
+    let signing = SigningKey::from_bytes(&[9u8; 32]);
+    let verifying = VerifyingKey::from(&signing);
+    let private_b64 = STANDARD.encode([9u8; 32]);
+
+    let azure_config = AzureBackendConfig {
+        base_url: "https://example.com".into(),
+        access_token: None,
+        max_retries: 1,
+        retry_backoff_ms: 1,
+        keys: vec![AzureKeyConfig {
+            key_id: "azure-local".into(),
+            resource: Some("keys/local/1".into()),
+            key_name: None,
+            key_version: None,
+            public_key: None,
+            kid: None,
+            local_private_key: Some(private_b64),
+        }],
+    };
+
+    let mut config = empty_config();
+    config.azure = Some(azure_config);
+    let client = KmsClient::from_config(config).expect("client");
+    let descriptor = KeyDescriptor::new(BackendLocator::new(BackendKind::Azure, "azure-local"));
+
+    let signature = client.sign_ed25519(&descriptor, b"payload").expect("sign");
+    assert_eq!(signature.len(), 64);
+
+    let public = client.public_ed25519(&descriptor).expect("public");
+    assert_eq!(public, verifying.to_bytes().to_vec());
+
+    let kid_value = client.key_kid(&descriptor).expect("kid");
+    let expected_kid = compute_kid(verifying.as_bytes());
+    assert_eq!(kid_value, expected_kid);
+}
+
+#[cfg(feature = "kms-azure")]
+#[test]
+fn azure_missing_public_strict_fails() {
+    let private_b64 = STANDARD.encode([11u8; 32]);
+    let azure_config = AzureBackendConfig {
+        base_url: "https://example.com".into(),
+        access_token: None,
+        max_retries: 1,
+        retry_backoff_ms: 1,
+        keys: vec![AzureKeyConfig {
+            key_id: "azure-strict".into(),
+            resource: Some("keys/strict/1".into()),
+            key_name: None,
+            key_version: None,
+            public_key: None,
+            kid: None,
+            local_private_key: Some(private_b64),
+        }],
+    };
+
+    let mut config = empty_config();
+    config.strict = true;
+    config.azure = Some(azure_config);
+    let err = KmsClient::from_config(config)
+        .err()
+        .expect("config should fail");
+    assert!(matches!(err, crate::KmsError::Config(_)));
+}
+
+#[cfg(feature = "kms-azure")]
+#[test]
+fn azure_remote_sign_and_public() {
+    use serde_json::json;
+
+    let signing = SigningKey::from_bytes(&[13u8; 32]);
+    let verifying = VerifyingKey::from(&signing);
+    let verifying_bytes = verifying.to_bytes();
+    let verifying_array: [u8; 32] = verifying_bytes
+        .as_slice()
+        .try_into()
+        .expect("verifying len");
+    let kid = compute_kid(&verifying_array);
+    let server = Server::http(("127.0.0.1", 0)).expect("server");
+    let base_url = format!("http://{}", server.server_addr());
+    let total = Arc::new(AtomicUsize::new(0));
+    let total_thread = Arc::clone(&total);
+    let verifying_vec = verifying_bytes.to_vec();
+    let verifying_vec_thread = verifying_vec.clone();
+    let kid_thread = kid.clone();
+    let signing_thread = signing;
+    let handle = thread::spawn(move || {
+        for mut request in server.incoming_requests() {
+            let url = request.url().to_string();
+            let method = request.method().clone();
+            if method == Method::Get && url == "/keys/demo/123" {
+                let body = json!({
+                    "public_key": STANDARD.encode(&verifying_vec_thread),
+                    "kid": kid_thread.clone(),
+                });
+                let mut response = Response::from_string(body.to_string());
+                response
+                    .add_header(Header::from_bytes("content-type", "application/json").unwrap());
+                request.respond(response).expect("respond");
+            } else if method == Method::Post && url == "/keys/demo/123/sign" {
+                let mut buf = String::new();
+                let mut reader = request.as_reader();
+                std::io::Read::read_to_string(&mut reader, &mut buf).expect("read body");
+                let payload: serde_json::Value = serde_json::from_str(&buf).expect("json");
+                let message_b64 = payload
+                    .get("message")
+                    .and_then(|value| value.as_str())
+                    .expect("message field");
+                let message = STANDARD
+                    .decode(message_b64.as_bytes())
+                    .expect("decode message");
+                let signature = signing_thread.sign(&message);
+                let body = json!({
+                    "signature": STANDARD.encode(signature.to_bytes()),
+                    "public_key": STANDARD.encode(&verifying_vec_thread),
+                    "kid": kid_thread.clone(),
+                });
+                let mut response = Response::from_string(body.to_string());
+                response
+                    .add_header(Header::from_bytes("content-type", "application/json").unwrap());
+                request.respond(response).expect("respond");
+            } else {
+                let response = Response::from_string("not found").with_status_code(404);
+                request.respond(response).expect("respond");
+            }
+            let served_requests = total_thread.fetch_add(1, Ordering::SeqCst) + 1;
+            if served_requests >= 2 {
+                break;
+            }
+        }
+    });
+
+    let azure_config = AzureBackendConfig {
+        base_url,
+        access_token: None,
+        max_retries: 1,
+        retry_backoff_ms: 1,
+        keys: vec![AzureKeyConfig {
+            key_id: "azure-remote".into(),
+            resource: Some("keys/demo/123".into()),
+            key_name: None,
+            key_version: None,
+            public_key: None,
+            kid: None,
+            local_private_key: None,
+        }],
+    };
+
+    let mut config = empty_config();
+    config.azure = Some(azure_config);
+    let client = KmsClient::from_config(config).expect("client");
+    let descriptor = KeyDescriptor::new(BackendLocator::new(BackendKind::Azure, "azure-remote"));
+
+    let public = client.public_ed25519(&descriptor).expect("public");
+    assert_eq!(public, verifying_vec);
+
+    let signature = client.sign_ed25519(&descriptor, b"payload").expect("sign");
+    assert_eq!(signature.len(), 64);
+
+    let kid_value = client.key_kid(&descriptor).expect("kid");
+    assert_eq!(kid_value, kid);
+
+    handle.join().expect("join");
+}
+
+#[cfg(feature = "kms-azure")]
+#[test]
+fn azure_duplicate_identifier_rejected() {
+    let secret = STANDARD.encode([0xAAu8; 32]);
+    let azure_config = AzureBackendConfig {
+        base_url: "https://example.com".into(),
+        access_token: None,
+        max_retries: 1,
+        retry_backoff_ms: 1,
+        keys: vec![
+            AzureKeyConfig {
+                key_id: "dup".into(),
+                resource: Some("keys/dup/1".into()),
+                key_name: None,
+                key_version: None,
+                public_key: None,
+                kid: None,
+                local_private_key: Some(secret.clone()),
+            },
+            AzureKeyConfig {
+                key_id: " dup ".into(),
+                resource: Some("keys/dup/2".into()),
+                key_name: None,
+                key_version: None,
+                public_key: None,
+                kid: None,
+                local_private_key: Some(secret),
+            },
+        ],
+    };
+
+    let mut config = empty_config();
+    config.azure = Some(azure_config);
+    let Err(err) = KmsClient::from_config(config) else {
+        panic!("config should fail");
+    };
+    match err {
+        crate::KmsError::Config(message) => {
+            assert!(message.contains("duplicate azure key identifier"));
+        }
+        other => panic!("unexpected error variant: {other:?}"),
+    }
+}
+
+#[cfg(feature = "kms-gcp")]
+#[test]
+fn gcp_resource_validation_rejected() {
+    let gcp_config = GcpBackendConfig {
+        base_url: "https://gcp.example".into(),
+        access_token: None,
+        max_retries: 1,
+        retry_backoff_ms: 1,
+        keys: vec![GcpKeyConfig {
+            key_id: "dup".into(),
+            resource: Some("///".into()),
+            public_key: None,
+            kid: None,
+        }],
+    };
+
+    let mut config = empty_config();
+    config.gcp = Some(gcp_config);
+    let Err(err) = KmsClient::from_config(config) else {
+        panic!("config should fail");
+    };
+    match err {
+        crate::KmsError::Config(message) => {
+            assert!(message.contains("cannot be empty") || message.contains("resource"));
+        }
+        other => panic!("unexpected error variant: {other:?}"),
+    }
+}
+
+#[cfg(feature = "kms-pkcs11")]
+static PKCS11_WRAP_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(feature = "kms-pkcs11")]
+struct Pkcs11WrapEnv {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    previous: Option<std::ffi::OsString>,
+}
+
+#[cfg(feature = "kms-pkcs11")]
+impl Pkcs11WrapEnv {
+    fn install(value: &str) -> Self {
+        let lock = PKCS11_WRAP_ENV_LOCK
+            .lock()
+            .expect("PKCS11 environment lock");
+        let previous = std::env::var_os("AUNSORM_KMS_PKCS11_WRAP_KEY");
+        std::env::set_var("AUNSORM_KMS_PKCS11_WRAP_KEY", value);
+        Self {
+            _lock: lock,
+            previous,
+        }
+    }
+}
+
+#[cfg(feature = "kms-pkcs11")]
+impl Drop for Pkcs11WrapEnv {
+    fn drop(&mut self) {
+        if let Some(previous) = self.previous.take() {
+            std::env::set_var("AUNSORM_KMS_PKCS11_WRAP_KEY", previous);
+        } else {
+            std::env::remove_var("AUNSORM_KMS_PKCS11_WRAP_KEY");
+        }
+    }
+}
+
+#[cfg(feature = "kms-pkcs11")]
+fn wrapped_pkcs11_seed(key: &[u8; 32], seed: &[u8], key_id: &str) -> String {
+    use aead::{Aead, Payload};
+    use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+    use rand_core::RngCore;
+
+    let mut rng = crate::AunsormNativeRng::new();
+    let mut nonce_bytes = [0u8; 12];
+    rng.fill_bytes(&mut nonce_bytes);
+    let nonce = Nonce::from(nonce_bytes);
+    let cipher = Aes256Gcm::new_from_slice(key).expect("AES key");
+    let ciphertext = cipher
+        .encrypt(
+            &nonce,
+            Payload {
+                msg: seed,
+                aad: key_id.as_bytes(),
+            },
+        )
+        .expect("actual seed encryption");
+    let mut envelope = nonce_bytes.to_vec();
+    envelope.extend_from_slice(&ciphertext);
+    STANDARD.encode(envelope)
+}
+
+#[cfg(feature = "kms-pkcs11")]
+fn software_pkcs11_config(key_id: &str, wrapped_seed: String) -> KmsConfig {
+    let mut config = empty_config();
+    config.pkcs11 = Some(Pkcs11BackendConfig {
+        module: None,
+        slot: None,
+        token_label: None,
+        user_pin_env: None,
+        keys: vec![Pkcs11KeyConfig {
+            key_id: key_id.into(),
+            label: None,
+            wrapped_seed: Some(wrapped_seed),
+            public_key: None,
+            kid: None,
+            rotation: None,
+            approvals: None,
+        }],
+    });
+    config
+}
+
+#[cfg(feature = "kms-pkcs11")]
+#[test]
+fn pkcs11_wrapped_software_seed_sign_and_public_roundtrip() {
+    let wrap_key = [7u8; 32];
+    let _env = Pkcs11WrapEnv::install(&STANDARD.encode(wrap_key));
+    let signing_seed = [21u8; 32];
+    let signing = SigningKey::from_bytes(&signing_seed);
+    let verifying = VerifyingKey::from(&signing);
+    let wrapped = wrapped_pkcs11_seed(&wrap_key, &signing_seed, "pkcs-key");
+    assert_eq!(STANDARD.decode(&wrapped).expect("envelope").len(), 60);
+    for strict in [false, true] {
+        let mut config = software_pkcs11_config("pkcs-key", wrapped.clone());
+        config.strict = strict;
+        let client = KmsClient::from_config(config).expect("real wrapped software client");
+        let descriptor = KeyDescriptor::new(BackendLocator::new(BackendKind::Pkcs11, "pkcs-key"));
+        let signature = client.sign_ed25519(&descriptor, b"payload").expect("sign");
+        let signature = Signature::from_slice(&signature).expect("signature bytes");
+        verifying
+            .verify_strict(b"payload", &signature)
+            .expect("actual signature verification");
+        assert!(verifying
+            .verify_strict(b"different payload", &signature)
+            .is_err());
+        assert_eq!(
+            client.public_ed25519(&descriptor).expect("public"),
+            verifying.to_bytes()
+        );
+        assert_eq!(
+            client.key_kid(&descriptor).expect("kid"),
+            compute_kid(verifying.as_bytes())
+        );
+    }
+}
+
+#[cfg(feature = "kms-pkcs11")]
+#[test]
+fn pkcs11_wrapped_seed_rejects_nonce_ciphertext_tag_and_identity_changes() {
+    let wrap_key = [7u8; 32];
+    let _env = Pkcs11WrapEnv::install(&STANDARD.encode(wrap_key));
+    let wrapped = wrapped_pkcs11_seed(&wrap_key, &[21u8; 32], "pkcs-key");
+    for index in [0, 11, 12, 43, 44, 59] {
+        let mut bytes = STANDARD.decode(&wrapped).expect("envelope");
+        bytes[index] ^= 1;
+        let config = software_pkcs11_config("pkcs-key", STANDARD.encode(bytes));
+        let error = KmsClient::from_config(config)
+            .err()
+            .expect("tamper must fail");
+        assert!(
+            matches!(error, crate::KmsError::Config(message) if message.contains("failed to unwrap seed"))
+        );
+    }
+    let config = software_pkcs11_config("other-key", wrapped.clone());
+    assert!(KmsClient::from_config(config).is_err());
+    std::env::set_var("AUNSORM_KMS_PKCS11_WRAP_KEY", STANDARD.encode([8u8; 32]));
+    assert!(KmsClient::from_config(software_pkcs11_config("pkcs-key", wrapped)).is_err());
+}
+
+#[cfg(feature = "kms-pkcs11")]
+#[test]
+fn pkcs11_rejects_raw_truncated_oversized_and_wrong_length_seed_envelopes() {
+    let key = [7u8; 32];
+    let _env = Pkcs11WrapEnv::install(&STANDARD.encode(key));
+    let wrapped = wrapped_pkcs11_seed(&key, &[21u8; 32], "pkcs-key");
+    for material in [
+        STANDARD.encode([31u8; 32]),
+        wrapped[..79].into(),
+        "A".repeat(1_000_000),
+        wrapped_pkcs11_seed(&key, &[21u8; 31], "pkcs-key"),
+        wrapped_pkcs11_seed(&key, &[21u8; 33], "pkcs-key"),
+    ] {
+        let mut config = software_pkcs11_config("pkcs-key", material);
+        config.strict = true;
+        let error = KmsClient::from_config(config)
+            .err()
+            .expect("invalid envelope must fail");
+        assert!(matches!(error, crate::KmsError::Config(message) if message.contains("60-byte")));
+    }
+}
+
+#[cfg(feature = "kms-pkcs11")]
+#[test]
+fn pkcs11_wrap_environment_bounds_and_encoding_reject_before_decryption() {
+    let key = [7u8; 32];
+    let _env = Pkcs11WrapEnv::install(&STANDARD.encode(key));
+    let wrapped = wrapped_pkcs11_seed(&key, &[21u8; 32], "pkcs-key");
+    for value in [
+        String::new(),
+        "A".repeat(1_000_000),
+        "!".repeat(44),
+        STANDARD.encode([7u8; 31]),
+    ] {
+        std::env::set_var("AUNSORM_KMS_PKCS11_WRAP_KEY", value);
+        assert!(
+            KmsClient::from_config(software_pkcs11_config("pkcs-key", wrapped.clone())).is_err()
+        );
+    }
+    std::env::remove_var("AUNSORM_KMS_PKCS11_WRAP_KEY");
+    assert!(KmsClient::from_config(software_pkcs11_config("pkcs-key", wrapped)).is_err());
+}
+
+#[test]
+fn signing_keys_enable_zeroize_on_drop_without_feature_unification() {
+    fn requires_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+    requires_zeroize_on_drop::<SigningKey>();
+}
+
+#[cfg(feature = "kms-pkcs11")]
+#[test]
+fn pkcs11_wrapped_public_metadata_matches_actual_software_key_in_both_modes() {
+    let key = [7u8; 32];
+    let _env = Pkcs11WrapEnv::install(&STANDARD.encode(key));
+    let signing = SigningKey::from_bytes(&[21u8; 32]);
+    let public = signing.verifying_key();
+    let wrapped = wrapped_pkcs11_seed(&key, &[21u8; 32], "pkcs-key");
+    for strict in [false, true] {
+        let mut config = software_pkcs11_config("pkcs-key", wrapped.clone());
+        config.strict = strict;
+        config.pkcs11.as_mut().expect("configured").keys[0].public_key =
+            Some(STANDARD.encode(public.as_bytes()));
+        let client = KmsClient::from_config(config).expect("matching public metadata");
+        let descriptor = KeyDescriptor::new(BackendLocator::new(BackendKind::Pkcs11, "pkcs-key"));
+        let bytes = client
+            .sign_ed25519(&descriptor, b"public metadata binding")
+            .expect("signature");
+        let signature = Signature::from_slice(&bytes).expect("signature bytes");
+        public
+            .verify_strict(b"public metadata binding", &signature)
+            .expect("actual verification");
+    }
+}
+
+#[cfg(feature = "kms-pkcs11")]
+#[test]
+fn pkcs11_wrapped_public_metadata_mismatch_and_malformed_values_fail_closed() {
+    let key = [7u8; 32];
+    let _env = Pkcs11WrapEnv::install(&STANDARD.encode(key));
+    let wrapped = wrapped_pkcs11_seed(&key, &[21u8; 32], "pkcs-key");
+    let other = SigningKey::from_bytes(&[22u8; 32]).verifying_key();
+    for strict in [false, true] {
+        for (value, expected_error) in [
+            (
+                STANDARD.encode(other.as_bytes()),
+                "does not match wrapped seed",
+            ),
+            ("!".repeat(44), "failed to decode pkcs11 public key"),
+            ("A".repeat(1_000_000), "must encode 32 bytes"),
+            (STANDARD.encode([0u8; 31]), "must be 32 bytes"),
+            (STANDARD.encode([0u8; 33]), "must be 32 bytes"),
+            (STANDARD.encode([0u8; 32]), "weak Ed25519 public key"),
+        ] {
+            let mut config = software_pkcs11_config("pkcs-key", wrapped.clone());
+            config.strict = strict;
+            config.pkcs11.as_mut().expect("configured").keys[0].public_key = Some(value);
+            let error = KmsClient::from_config(config)
+                .err()
+                .expect("invalid public metadata must fail");
+            assert!(
+                matches!(error, crate::KmsError::Config(message) if message.contains(expected_error))
+            );
+        }
+    }
+}
+
+#[cfg(feature = "kms-mlkem-seed")]
+fn local_seed_store_fixture(
+    purpose: &str,
+    wrapping_key: &[u8],
+    fallback: bool,
+) -> (NamedTempFile, KmsClient) {
+    use zeroize::Zeroizing;
+
+    let id = hex::encode([3_u8; 16]);
+    let mut file = NamedTempFile::new().unwrap();
+    let doc = serde_json::json!({
+        "version": 2,
+        "keys": [{
+            "id": id,
+            "purpose": purpose,
+            "material": STANDARD.encode(wrapping_key),
+        }]
+    });
+    let plaintext = Zeroizing::new(serde_json::to_vec(&doc).unwrap());
+    let metadata = BackupMetadata::new(OffsetDateTime::UNIX_EPOCH, vec![id], 2);
+    let backup = EncryptedBackup::seal(&plaintext, &[9; 32], metadata).unwrap();
+    file.write_all(&backup.to_bytes().unwrap()).unwrap();
+    file.flush().unwrap();
+    let config = KmsConfig::local_only_with_key(file.path(), &[9; 32])
+        .unwrap()
+        .with_fallback(fallback);
+    let client = KmsClient::from_config(config).unwrap();
+    (file, client)
+}
+
+#[cfg(feature = "kms-mlkem-packet")]
+fn exercise_protected_packet(
+    client: &KmsClient,
+    record: &[u8; 92],
+    expected: &crate::MlKemSeedContext,
+    recipient: &aunsorm_pqc::kem::KemPublicKey,
+) {
+    use aunsorm_core::{calibration::calib_from_text, salts::Salts, KdfPreset, KdfProfile};
+    use aunsorm_packet::{
+        encrypt_pqc_one_shot_rustcrypto, AeadAlgorithm, DecryptParams, EncryptParams,
+    };
+
+    let (calibration, _) = calib_from_text(b"fixture-org-salt", "protected packet").unwrap();
+    let salts = Salts::new(vec![1; 16], vec![2; 16], vec![3; 16]).unwrap();
+    let profile = KdfProfile::preset(KdfPreset::Low);
+    let payload = b"synthetic protected packet";
+    let params = EncryptParams {
+        password: "test fixture password",
+        password_salt: b"fixture-password",
+        calibration: &calibration,
+        salts: &salts,
+        plaintext: payload,
+        aad: b"trusted application context",
+        profile,
+        algorithm: AeadAlgorithm::AesGcm,
+        strict: true,
+        kem: None,
+    };
+    let encoded = encrypt_pqc_one_shot_rustcrypto(&params, recipient)
+        .unwrap()
+        .to_base64()
+        .unwrap();
+    let open = DecryptParams {
+        password: params.password,
+        password_salt: params.password_salt,
+        calibration: &calibration,
+        salts: &salts,
+        profile,
+        aad: params.aad,
+        strict: true,
+        packet: &encoded,
+    };
+    let decrypted = client
+        .decrypt_mlkem_seed_packet(record, expected, recipient.as_bytes(), &open)
+        .unwrap();
+    assert_eq!(decrypted.plaintext, payload);
+    let oversized = "A".repeat(8 * 1024 * 1024 + 1);
+    let oversized_packet = DecryptParams {
+        packet: &oversized,
+        ..open
+    };
+    assert!(matches!(
+        client.decrypt_mlkem_seed_packet(&[0; 92], expected, recipient.as_bytes(), &oversized_packet),
+        Err(crate::KmsError::Crypto(message)) if message == "encoded ML-KEM packet is too large"
+    ));
+    let other_context = DecryptParams {
+        aad: b"other context",
+        ..open
+    };
+    assert!(client
+        .decrypt_mlkem_seed_packet(record, expected, recipient.as_bytes(), &other_context)
+        .is_err());
+}
+
+#[cfg(feature = "kms-mlkem-seed")]
+fn seal_seed_fixture(
+    key: &crate::SeedKey,
+    expected: &crate::MlKemSeedContext,
+    public: &[u8],
+    suite: u8,
+    wrapping_key: &[u8],
+    native: &mut crate::AunsormNativeRng,
+) -> [u8; 92] {
+    use aes_gcm::{aead::AeadInPlace, Aes256Gcm, KeyInit, Nonce};
+    use rand_core::RngCore;
+
+    // Independent synthetic writer follows the provider probe's v1 format.
+    let mut aad = b"Aunsorm/ML-KEM/seed-record/v1/AES-256-GCM".to_vec();
+    aad.push(suite);
+    aad.extend_from_slice(&expected.tenant_id);
+    aad.extend_from_slice(&expected.recipient_id);
+    aad.extend_from_slice(&expected.wrapping_key_id);
+    aad.extend_from_slice(&expected.generation.to_be_bytes());
+    aad.extend_from_slice(public);
+    let mut nonce = [0_u8; 12];
+    native.try_fill_bytes(&mut nonce).unwrap();
+    let cipher = Aes256Gcm::new_from_slice(wrapping_key).unwrap();
+    let mut seed = key.export_seed();
+    let tag = cipher
+        .encrypt_in_place_detached(&Nonce::from(nonce), &aad, &mut seed[..])
+        .unwrap();
+    let mut record = [0_u8; 92];
+    record[..12].copy_from_slice(&nonce);
+    record[12..76].copy_from_slice(&seed[..]);
+    record[76..].copy_from_slice(&tag);
+    record
+}
+
+#[cfg(feature = "kms-mlkem-seed")]
+#[test]
+fn protected_mlkem_seed_local_backend() {
+    use aunsorm_pqc::experimental_mlkem::NativeRngBridge;
+    use aunsorm_pqc::kem::{self, KemAlgorithm, KemPublicKey};
+    use rand_core::RngCore;
+    use zeroize::Zeroizing;
+
+    use crate::{MlKemSeedContext, SeedAlgorithm, SeedKey};
+
+    let mut rng = NativeRngBridge::try_new().unwrap();
+    let mut native = crate::AunsormNativeRng::try_new().unwrap();
+    let mut wrapping_key = Zeroizing::new([0_u8; 32]);
+    native.try_fill_bytes(&mut wrapping_key[..]).unwrap();
+    let (_file, client) = local_seed_store_fixture("mlkem-seed-wrap", &wrapping_key[..], true);
+    let locator = BackendLocator::new(BackendKind::Local, hex::encode([3_u8; 16]));
+    assert!(matches!(
+        client.wrap_key(&locator, b"generic payload", b"aad"),
+        Err(crate::KmsError::Unsupported { .. })
+    ));
+    assert!(matches!(
+        client.unwrap_key(&locator, &[0; 92], b"aad"),
+        Err(crate::KmsError::Unsupported { .. })
+    ));
+
+    // A valid seed envelope must not be accepted by a generic-purpose key,
+    // even if the identifier and AES material are exactly the same.
+    let (_generic_file, generic_client) =
+        local_seed_store_fixture("aes256-wrap", &wrapping_key[..], false);
+
+    for (algorithm, kem_algorithm, suite) in [
+        (SeedAlgorithm::MlKem768, KemAlgorithm::MlKem768, 1_u8),
+        (SeedAlgorithm::MlKem1024, KemAlgorithm::MlKem1024, 2_u8),
+    ] {
+        let key = SeedKey::generate(algorithm, &mut rng).unwrap();
+        let public = key.public_key();
+        let expected = MlKemSeedContext {
+            tenant_id: [1; 16],
+            recipient_id: [2; 16],
+            wrapping_key_id: [3; 16],
+            generation: 1,
+            algorithm,
+        };
+        let record = seal_seed_fixture(
+            &key,
+            &expected,
+            &public,
+            suite,
+            &wrapping_key[..],
+            &mut native,
+        );
+        let restored = client.open_mlkem_seed(&record, &expected, &public).unwrap();
+        assert!(generic_client
+            .open_mlkem_seed(&record, &expected, &public)
+            .is_err());
+        assert!(matches!(
+            client.unwrap_key(&locator, &record, b"generic aad"),
+            Err(crate::KmsError::Unsupported { .. })
+        ));
+        let recipient = KemPublicKey::from_bytes_rustcrypto(kem_algorithm, &public).unwrap();
+        let capsule = kem::encapsulate_rustcrypto(kem_algorithm, &recipient, &mut rng).unwrap();
+        let shared = restored.decapsulate(capsule.ciphertext()).unwrap();
+        assert!(&shared[..] == capsule.shared_secret());
+        #[cfg(feature = "kms-mlkem-packet")]
+        exercise_protected_packet(&client, &record, &expected, &recipient);
+        for index in 0..record.len() {
+            let mut altered = record;
+            altered[index] ^= 1;
+            assert!(client
+                .open_mlkem_seed(&altered, &expected, &public)
+                .is_err());
+        }
+        for altered in [
+            MlKemSeedContext {
+                tenant_id: [4; 16],
+                ..expected
+            },
+            MlKemSeedContext {
+                recipient_id: [4; 16],
+                ..expected
+            },
+            MlKemSeedContext {
+                wrapping_key_id: [4; 16],
+                ..expected
+            },
+            MlKemSeedContext {
+                generation: 2,
+                ..expected
+            },
+            MlKemSeedContext {
+                generation: 0,
+                ..expected
+            },
+        ] {
+            assert!(client.open_mlkem_seed(&record, &altered, &public).is_err());
+        }
+        let mut wrong = public;
+        wrong[0] ^= 1;
+        assert!(client.open_mlkem_seed(&record, &expected, &wrong).is_err());
+    }
+}
+
+#[test]
+fn dedicated_seed_purpose_survives_local_store_roundtrip() {
+    let id = "abcdef0123456789abcdef0123456789";
+    let document = serde_json::json!({
+        "version": 2,
+        "keys": [
+            {"id": id, "purpose": "mlkem-seed-wrap", "material": STANDARD.encode([5_u8; 32])},
+            {"id": "generic", "purpose": "aes256-wrap", "material": STANDARD.encode([6_u8; 32])}
+        ]
+    });
+    let key = [9_u8; 32];
+    let metadata = BackupMetadata::new(
+        OffsetDateTime::UNIX_EPOCH,
+        vec![id.to_owned(), "generic".to_owned()],
+        2,
+    );
+    let backup =
+        EncryptedBackup::seal(&serde_json::to_vec(&document).unwrap(), &key, metadata).unwrap();
+    let backend = LocalBackend::from_encrypted_bytes(&backup.to_bytes().unwrap(), &key).unwrap();
+    let exported = backend.export_encrypted(&key).unwrap();
+    let restored = LocalBackend::from_encrypted_bytes(&exported, &key).unwrap();
+    for store in [&backend, &restored] {
+        assert!(matches!(
+            store.wrap_key(id, b"payload", b"aad"),
+            Err(crate::KmsError::Unsupported { .. })
+        ));
+        assert!(matches!(
+            store.unwrap_key(id, &[0; 92], b"aad"),
+            Err(crate::KmsError::Unsupported { .. })
+        ));
+        let wrapped = store.wrap_key("generic", b"payload", b"aad").unwrap();
+        assert_eq!(
+            store.unwrap_key("generic", &wrapped, b"aad").unwrap(),
+            b"payload"
+        );
+    }
+
+    for bad_id in [
+        "ABCDEF0123456789abcdef0123456789",
+        "short",
+        "zbcdef0123456789abcdef0123456789",
+    ] {
+        let mut invalid = document.clone();
+        invalid["keys"][0]["id"] = serde_json::json!(bad_id);
+        let metadata = BackupMetadata::new(
+            OffsetDateTime::UNIX_EPOCH,
+            vec![bad_id.to_owned(), "generic".to_owned()],
+            2,
+        );
+        let backup =
+            EncryptedBackup::seal(&serde_json::to_vec(&invalid).unwrap(), &key, metadata).unwrap();
+        assert!(matches!(
+            LocalBackend::from_encrypted_bytes(&backup.to_bytes().unwrap(), &key),
+            Err(crate::KmsError::Config(_))
+        ));
+    }
+}
+
+#[test]
+fn local_store_enforces_dedicated_seed_material_uniqueness() {
+    let seed_id = "abcdef0123456789abcdef0123456789";
+    let other_seed_id = "00112233445566778899aabbccddeeff";
+    let entry = |id: &str, purpose: &str, secret: u8| {
+        serde_json::json!({
+            "id": id,
+            "purpose": purpose,
+            "material": STANDARD.encode([secret; 32]),
+        })
+    };
+    let load = |keys: Vec<serde_json::Value>| {
+        let key_ids = keys
+            .iter()
+            .map(|entry| entry["id"].as_str().unwrap().to_owned())
+            .collect();
+        let metadata = BackupMetadata::new(OffsetDateTime::UNIX_EPOCH, key_ids, 2);
+        let doc = serde_json::json!({"version": 2, "keys": keys});
+        let key = [9_u8; 32];
+        let backup =
+            EncryptedBackup::seal(&serde_json::to_vec(&doc).unwrap(), &key, metadata).unwrap();
+        LocalBackend::from_encrypted_bytes(&backup.to_bytes().unwrap(), &key)
+    };
+    let dedicated = entry(seed_id, "mlkem-seed-wrap", 5);
+    let mut signing_with_previous = entry("signing", "ed25519-sign", 7);
+    let historical_signing_key = ed25519_dalek::SigningKey::from_bytes(&[5; 32]);
+    signing_with_previous["metadata"] = serde_json::json!({
+        "previous_versions": [{
+            "kid": "previous",
+            "public_key": STANDARD.encode(historical_signing_key.verifying_key().to_bytes()),
+            "seed": STANDARD.encode([5_u8; 32]),
+        }]
+    });
+    for alias in [
+        entry(other_seed_id, "mlkem-seed-wrap", 5),
+        entry("generic", "aes256-wrap", 5),
+        entry("signing", "ed25519-sign", 5),
+        signing_with_previous,
+    ] {
+        for keys in [
+            vec![dedicated.clone(), alias.clone()],
+            vec![alias, dedicated.clone()],
+        ] {
+            assert!(matches!(
+                load(keys),
+                Err(crate::KmsError::Config(message))
+                    if message == "ML-KEM seed wrapping material must not be reused"
+            ));
+        }
+    }
+    let backend = load(vec![
+        dedicated,
+        entry(other_seed_id, "mlkem-seed-wrap", 8),
+        entry("generic-one", "aes256-wrap", 6),
+        entry("generic-two", "aes256-wrap", 6),
+        entry("signing", "ed25519-sign", 7),
+    ])
+    .unwrap();
+    let bytes = backend.export_encrypted(&[9; 32]).unwrap();
+    let reloaded = LocalBackend::from_encrypted_bytes(&bytes, &[9; 32]).unwrap();
+    assert_eq!(backend.key_ids(), reloaded.key_ids());
+}
+
+#[test]
+fn bound_local_restore_commits_only_the_approved_backup_and_target() {
+    use crate::{
+        bound_local_restore_message, ApprovalBundle, ApprovalSignature,
+        BOUND_LOCAL_RESTORE_OPERATION,
+    };
+
+    let signer = SigningKey::from_bytes(&[0x34; 32]);
+    let second = SigningKey::from_bytes(&[0x37; 32]);
+    let encryption_key = [9; 32];
+    let make_backup = |seed: u8| {
+        let document = serde_json::json!({
+            "version": 2,
+            "keys": [{
+                "id": "jwt-sign",
+                "purpose": "ed25519-sign",
+                "material": STANDARD.encode([seed; 32]),
+                "metadata": {
+                    "approvals": {
+                        "required": 2,
+                        "signers": [
+                            { "id": "fixture", "public_key": STANDARD.encode(signer.verifying_key().to_bytes()) },
+                            { "id": "fixture-two", "public_key": STANDARD.encode(second.verifying_key().to_bytes()) }
+                        ]
+                    }
+                }
+            }]
+        });
+        let metadata = BackupMetadata::new(OffsetDateTime::UNIX_EPOCH, vec!["jwt-sign".into()], 2);
+        EncryptedBackup::seal(
+            &serde_json::to_vec(&document).unwrap(),
+            &encryption_key,
+            metadata,
+        )
+        .unwrap()
+        .to_bytes()
+        .unwrap()
+    };
+    let before = make_backup(0x35);
+    let intended = make_backup(0x36);
+    let mut file = NamedTempFile::new().unwrap();
+    file.write_all(&before).unwrap();
+    file.flush().unwrap();
+    let target = [0x21; 16];
+    let config = || KmsConfig::local_only_with_key(file.path(), &encryption_key).unwrap();
+    let client = KmsClient::from_config_for_bound_restore(config(), target).unwrap();
+    let separate = KmsClient::from_config_for_bound_restore(config(), [0x22; 16]).unwrap();
+    let expiry = OffsetDateTime::now_utc().unix_timestamp() + 120;
+    let approve = |deadline| {
+        let message = bound_local_restore_message(&target, &intended, deadline);
+        ApprovalBundle::new(
+            BOUND_LOCAL_RESTORE_OPERATION,
+            [("fixture", &signer), ("fixture-two", &second)]
+                .into_iter()
+                .map(|(id, key)| ApprovalSignature::new(id, key.sign(&message).to_bytes().to_vec()))
+                .collect(),
+            None,
+        )
+    };
+    let approval = approve(expiry);
+    let expired = expiry - 121;
+    let descriptor = KeyDescriptor::new(BackendLocator::new(BackendKind::Local, "jwt-sign"));
+    assert!(matches!(
+        client.restore_local_backup_with_approvals(&intended, &encryption_key, &approval),
+        Err(crate::KmsError::Approval(message)) if message == "this client requires bound local restore"
+    ));
+    assert!(client
+        .restore_local_backup_bound(&intended, &encryption_key, expired, &approve(expired))
+        .is_err());
+    let prior = client.key_kid(&descriptor).unwrap();
+    assert!(client
+        .restore_local_backup_bound(&before, &encryption_key, expiry, &approval)
+        .is_err());
+    assert!(client
+        .restore_local_backup_bound(&intended, &encryption_key, expiry + 1, &approval)
+        .is_err());
+    assert!(separate
+        .restore_local_backup_bound(&intended, &encryption_key, expiry, &approval)
+        .is_err());
+    assert_eq!(client.key_kid(&descriptor).unwrap(), prior);
+    assert_eq!(separate.key_kid(&descriptor).unwrap(), prior);
+    client
+        .restore_local_backup_bound(&intended, &encryption_key, expiry, &approval)
+        .unwrap();
+    assert_ne!(client.key_kid(&descriptor).unwrap(), prior);
+}
