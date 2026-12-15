@@ -1,0 +1,42 @@
+[package]
+name = "aunsorm-pqc"
+version = "0.5.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Post-quantum cryptography bridge for Aunsorm secure tooling"
+rust-version.workspace = true
+readme = "README.md"
+authors = ["Aunsorm Authors <security@aunsorm.dev>"]
+repository = "https://github.com/Neudzulab/Aunsorm-Security-Platform"
+homepage = "https://github.com/Neudzulab/Aunsorm-Security-Platform"
+keywords = ["post-quantum", "pqc", "ml-kem", "ml-dsa", "cryptography"]
+categories = ["cryptography", "no-std"]
+
+[features]
+default = ["kem-mlkem-768", "sig-mldsa-65"]
+kem-mlkem-768 = ["pqcrypto-mlkem"]
+kem-mlkem-1024 = ["pqcrypto-mlkem"]
+# Explicit experimental API; does not change existing KEM feature routing.
+kem-rustcrypto = ["dep:aunsorm-core", "dep:ml-kem", "dep:rand_core_06", "dep:rand_core_10"]
+sig-mldsa-65 = ["pqcrypto-mldsa"]
+sig-falcon-512 = ["pqcrypto-falcon"]
+sig-sphincs-shake-128f = ["pqcrypto-sphincsplus"]
+
+[dependencies]
+aunsorm-core = { path = "../core", version = "0.5", optional = true }
+ml-kem = { version = "=0.3.8", features = ["zeroize", "hazmat"], optional = true }
+rand_core_06 = { package = "rand_core", version = "=0.6.4", features = ["std"], optional = true }
+rand_core_10 = { package = "rand_core", version = "=0.10.1", default-features = false, optional = true }
+thiserror = { workspace = true }
+zeroize = { workspace = true }
+sha3 = { workspace = true }
+subtle = { workspace = true }
+base64 = { workspace = true }
+pqcrypto-mlkem = { workspace = true, optional = true }
+pqcrypto-mldsa = { workspace = true, optional = true }
+pqcrypto-falcon = { workspace = true, optional = true }
+pqcrypto-sphincsplus = { workspace = true, optional = true }
+pqcrypto-traits = { workspace = true }
+
+[dev-dependencies]
+hex = { workspace = true }

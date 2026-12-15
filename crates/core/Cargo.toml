@@ -1,0 +1,34 @@
+[package]
+name = "aunsorm-core"
+version = "0.5.0"
+edition = "2021"
+rust-version.workspace = true
+license = "Apache-2.0"
+description = "Core cryptographic primitives for the Aunsorm security toolkit."
+readme = "README.md"
+authors = ["Aunsorm Authors <security@aunsorm.dev>"]
+repository = "https://github.com/Neudzulab/Aunsorm-Security-Platform"
+homepage = "https://github.com/Neudzulab/Aunsorm-Security-Platform"
+keywords = ["cryptography", "security", "zero-trust", "entropy", "rng"]
+categories = ["cryptography", "authentication"]
+
+[dependencies]
+argon2 = { workspace = true }
+base64 = { workspace = true }
+hkdf = { workspace = true }
+rand_core = { workspace = true }
+serde = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+zeroize = { workspace = true }
+sysinfo = { workspace = true }
+unicode-normalization = { workspace = true }
+subtle = { workspace = true }
+hex = { workspace = true }
+chacha20 = { version = "0.9", features = ["zeroize"] }
+
+[dev-dependencies]
+criterion = { workspace = true }
+rand = "0.8"
+proptest = "=1.4.0"
+serde_json = { workspace = true }

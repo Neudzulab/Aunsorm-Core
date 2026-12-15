@@ -1,0 +1,50 @@
+[package]
+name = "aunsorm-tests"
+version = "0.5.0"
+edition = "2021"
+rust-version.workspace = true
+license = "Apache-2.0"
+publish = false
+
+[features]
+default = []
+http3-experimental = ["aunsorm-server/http3-experimental"]
+aes-siv = ["aunsorm-packet/aes-siv"]
+kms-gcp = ["aunsorm-kms/kms-gcp"]
+kms-azure = ["aunsorm-kms/kms-azure"]
+kms-pkcs11 = ["aunsorm-kms/kms-pkcs11"]
+kms-remote = ["kms-gcp", "kms-azure"]
+
+[dependencies]
+statrs = { workspace = true }
+aunsorm-core = { path = "../crates/core" }
+aunsorm-acme = { path = "../crates/acme" }
+aunsorm-packet = { path = "../crates/packet" }
+aunsorm-jwt = { path = "../crates/jwt", features = ["kms"] }
+http = "0.2"
+aunsorm-kms = { path = "../crates/kms" }
+aunsorm-x509 = { path = "../crates/x509" }
+aunsorm-server = { path = "../crates/server" }
+aunsorm-mdm = { path = "../crates/mdm" }
+proptest = "=1.4.0"
+base64 = { workspace = true }
+rand_core = "0.6"
+sha2 = { workspace = true }
+hex = { workspace = true }
+hmac = { workspace = true }
+aes-gcm = { workspace = true }
+ed25519-dalek = { version = "~2.1", default-features = false, features = ["std"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tiny_http = "0.12"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+pem = "3"
+tempfile = "3"
+x509-parser = "0.18"
+axum = { version = "0.7", features = ["json"] }
+tower = { version = "0.4", features = ["util"] }
+http-body-util = "0.1"
+url = { workspace = true }
+time = { version = "0.3", features = ["formatting", "macros", "parsing"] }
+anyhow = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

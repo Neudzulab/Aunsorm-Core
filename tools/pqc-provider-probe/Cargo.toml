@@ -1,0 +1,33 @@
+[package]
+name = "aunsorm-pqc-provider-probe"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+
+# Independent evaluation graph; do not change the production workspace lock.
+[workspace]
+
+[dependencies]
+aunsorm-pqc = { path = "../../crates/pqc", default-features = false, features = ["kem-rustcrypto"] }
+# Match the existing platform AES-GCM line; enable secret-state zeroization
+# where supported, without enabling provider-owned randomness.
+aes = { version = "=0.8.4", default-features = false, features = ["zeroize"] }
+aes-gcm = { version = "=0.10.3", default-features = false, features = ["aes", "zeroize"] }
+aunsorm-core = { path = "../../crates/core" }
+ml-kem = { version = "=0.3.8", default-features = true, features = ["zeroize", "hazmat"] }
+rand_core = { version = "=0.10.1", default-features = false }
+rand_core_06 = { package = "rand_core", version = "=0.6.4", features = ["std"] }
+zeroize = "1.8"
+# Match the server SQLite line for an isolated transaction model.
+rusqlite = { version = "=0.31.0", default-features = false, features = ["bundled"] }
+
+[dev-dependencies]
+criterion = { version = "=0.5.1", default-features = false, features = ["cargo_bench_support"] }
+# Existing provider is used only for cross-provider compatibility regression tests.
+aunsorm-pqc = { path = "../../crates/pqc", default-features = false, features = ["kem-mlkem-768", "kem-mlkem-1024"] }
+
+[[bench]]
+name = "mlkem_comparison"
+path = "benches/mlkem_comparison.rs"
+harness = false

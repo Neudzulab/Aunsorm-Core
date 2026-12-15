@@ -1,0 +1,38 @@
+# syntax=docker/dockerfile:1
+
+FROM rustlang/rust:nightly AS builder
+
+WORKDIR /build
+
+# Copy Cargo.lock first for dependency caching layer
+COPY Cargo.lock ./
+
+# Copy all source code
+COPY . .
+
+# Build server binary (auth endpoints) with HTTP/3 support.
+# Docker layers will cache based on Cargo.lock changes.
+RUN cargo build --release --locked -p aunsorm-server --features http3-experimental,otel
+
+FROM debian:bookworm-slim AS runtime
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN useradd --system --uid 10002 aunsorm-auth
+
+WORKDIR /srv
+RUN install -d -o aunsorm-auth -g aunsorm-auth /srv/data
+COPY --from=builder /build/target/release/aunsorm-server /usr/local/bin/aunsorm-auth
+
+ENV AUNSORM_LISTEN=0.0.0.0:50011
+ENV SERVICE_MODE=auth-service
+ENV RUST_LOG=info
+
+USER aunsorm-auth
+EXPOSE 50011
+
+HEALTHCHECK --interval=30s --timeout=5s --retries=3 --start-period=10s \
+  CMD curl -f http://localhost:50011/health || exit 1
+
+ENTRYPOINT ["aunsorm-auth"]

@@ -1,0 +1,47 @@
+[package]
+name = "aunsorm-cli"
+version = "0.5.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Command-line interface for the Aunsorm secure tooling suite"
+rust-version.workspace = true
+publish = false
+
+[features]
+default = []
+aes-siv = ["aunsorm-packet/aes-siv"]
+experimental-receive-checkpoint = ["dep:aes-siv"]
+
+[dependencies]
+aunsorm-acme = { path = "../acme" }
+aunsorm-core = { path = "../core" }
+aunsorm-jwt = { path = "../jwt", features = ["sqlite", "kms"] }
+aunsorm-kms = { path = "../kms" }
+aunsorm-packet = { path = "../packet" }
+aunsorm-pqc = { path = "../pqc" }
+aunsorm-x509 = { path = "../x509" }
+endpoint-validator = { path = "../endpoint-validator" }
+aes-siv = { workspace = true, optional = true }
+base64 = { workspace = true }
+clap = { workspace = true }
+hex = { workspace = true }
+hkdf = { workspace = true }
+http = "0.2"
+humantime = "2"
+pem = "3"
+rand_core = { workspace = true }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+ureq = { version = "2.9" }
+url = { workspace = true }
+zeroize = { workspace = true }
+tokio = { version = "1", features = ["rt-multi-thread"] }
+tempfile = "3"
+
+[dev-dependencies]
+assert_cmd = "2"
+predicates = "3"
+tiny_http = "0.12"

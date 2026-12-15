@@ -1,0 +1,70 @@
+name: ML-KEM performance
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'tools/pqc-provider-probe/**'
+      - 'crates/pqc/**'
+      - 'crates/core/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/mlkem-performance.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mlkem-performance-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  benchmark:
+    name: ML-KEM provider comparison (release)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: tools/pqc-provider-probe
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Install pinned compiler
+        run: rustup toolchain install 1.100.1 --profile minimal --component clippy
+      - name: Verify locked graph and record environment
+        run: |
+          test -f Cargo.lock
+          mkdir -p benchmark-evidence
+          {
+            git rev-parse HEAD
+            rustup run 1.100.1 rustc -vV
+            rustup run 1.100.1 cargo --version
+            uname -a
+            lscpu
+            sha256sum Cargo.lock
+            printf 'RUSTFLAGS=%s\n' "${RUSTFLAGS:-}"
+            printf 'CARGO_ENCODED_RUSTFLAGS=%s\n' "${CARGO_ENCODED_RUSTFLAGS:-}"
+            cargo +1.100.1 tree --locked -e features
+          } > benchmark-evidence/environment.txt
+          cp Cargo.lock benchmark-evidence/Cargo.lock
+          cat benchmark-evidence/environment.txt
+      - name: Verify provider correctness and benchmark lint
+        run: |
+          cargo +1.100.1 test --locked
+          cargo +1.100.1 clippy --locked --all-targets -- -D warnings
+      - name: Measure release-mode operations
+        run: |
+          set -o pipefail
+          cargo +1.100.1 bench --locked --bench mlkem_comparison -- --noplot 2>&1 | tee benchmark-evidence/criterion.log
+      - name: Upload benchmark evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mlkem-performance-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            tools/pqc-provider-probe/benchmark-evidence
+            tools/pqc-provider-probe/target/criterion
+          if-no-files-found: warn
+          retention-days: 30

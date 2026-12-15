@@ -1,0 +1,1198 @@
+openapi: 3.0.3
+info:
+  title: Aunsorm Auth Service API
+  version: 0.5.0
+  description: |
+    JWT authentication, OAuth 2.0 + PKCE flows, and token management service.
+    
+    **Features:**
+    - JWT token generation and verification
+    - OAuth 2.0 authorization code flow with PKCE
+    - JWKS public key publication
+    - Token introspection and transparency logs
+    - JTI-based replay protection
+  contact:
+    name: Aunsorm Security Team
+    url: https://github.com/Neudzulab/aunsorm-crypt
+  license:
+    name: MIT
+    url: https://opensource.org/licenses/MIT
+
+servers:
+  - url: http://{host}:50011
+    description: Deployment host (configure HOST in .env or your runtime environment)
+    variables:
+      host:
+        default: aunsorm.local
+        description: Hostname or IP address for the auth service
+  - url: http://aunsorm-auth:50011
+    description: Docker Internal Network
+  - url: https://auth.aunsorm.production
+    description: Production (configure with HOST environment variable)
+
+tags:
+  - name: JWT
+    description: JWT token generation and verification
+  - name: Sessions
+    description: Session key material and HMAC helpers for first-party applications
+  - name: OAuth 2.0
+    description: OAuth 2.0 authorization flows with PKCE
+  - name: HTTP3
+    description: Experimental HTTP/3 capability discovery
+  - name: Health
+    description: Service health and monitoring
+
+paths:
+  /http3/capabilities:
+    get:
+      tags: [HTTP3]
+      summary: Discover experimental HTTP/3 and datagram capabilities
+      operationId: http3Capabilities
+      security: []
+      description: |
+        Available without authentication. Enabled builds return 200; builds without
+        http3-experimental return 501. An exact match of If-None-Match to the current
+        weak ETag returns 304 for either profile. Cache-Control is no-cache.
+        Audio is channel 3, mono pcm_s16le at 96000 Hz with 960 samples per 10 ms
+        frame. Each full plaintext frame is 1920 bytes. Fragments contain at most
+        960 opaque bytes; encrypted envelopes must be authenticated/decrypted before
+        PCM reassembly. Complete-frame helpers reject loss, duplicates and mixed
+        stream, timestamp or sequence base. Callers isolate sessions/connections
+        and authenticate fragment metadata with the envelope.
+      parameters:
+        - in: header
+          name: If-None-Match
+          schema: {type: string}
+          description: Exact ETag received from the preceding response
+      responses:
+        '200':
+          description: Experimental HTTP/3 capability profile
+          headers:
+            ETag: {schema: {type: string}}
+            Cache-Control: {schema: {type: string, enum: [no-cache]}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Http3Capabilities'}
+              example:
+                enabled: true
+                status: active
+                alt_svc_port: 50011
+                alt_svc_max_age: 3600
+                datagrams:
+                  supported: true
+                  max_payload_bytes: 1150
+                  channels:
+                    - {channel: 0, label: telemetry, purpose: OpenTelemetry metrics}
+                    - {channel: 1, label: audit, purpose: Authorization audit events}
+                    - {channel: 2, label: ratchet, purpose: Session ratchet observations}
+                    - {channel: 3, label: audio, purpose: 96kHz mono PCM shards}
+                  audio_profile:
+                    channel: 3
+                    sample_rate_hz: 96000
+                    channels: 1
+                    sample_format: pcm_s16le
+                    frame_samples: 960
+                    frame_duration_ms: 10
+                    fragmentation: Multiple datagram shards per complete 10ms frame
+                  notes: Experimental postcard datagrams; encrypted shard bodies are opaque
+        '501':
+          description: Feature disabled in this build; supported is false and optional profiles are null
+          headers:
+            ETag: {schema: {type: string}}
+            Cache-Control: {schema: {type: string, enum: [no-cache]}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Http3Capabilities'}
+              example:
+                enabled: false
+                status: feature_disabled
+                alt_svc_port: null
+                alt_svc_max_age: null
+                datagrams:
+                  supported: false
+                  max_payload_bytes: null
+                  channels: []
+                  audio_profile: null
+                  notes: HTTP/3 experimental feature is disabled
+        '304':
+          description: Profile unchanged; no response body
+          headers:
+            ETag: {schema: {type: string}}
+            Cache-Control: {schema: {type: string, enum: [no-cache]}}
+  /health:
+    get:
+      tags:
+        - Health
+      summary: Health check endpoint
+      description: Returns service health status
+      operationId: healthCheck
+      responses:
+        '200':
+          description: Service is healthy
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: OK
+                  clock:
+                    type: object
+                    properties:
+                      status:
+                        type: string
+                        example: ok
+                      ageMs:
+                        type: integer
+                        format: int64
+                        example: 942
+                      maxMs:
+                        type: integer
+                        format: int64
+                        example: 30000
+                      authority:
+                        type: string
+                        example: ntp.prod.aunsorm
+                      attestedUnixMs:
+                        type: integer
+                        format: int64
+                        example: 1730236812345
+                      refreshEnabled:
+                        type: boolean
+                        example: true
+                      message:
+                        type: string
+                        nullable: true
+                        example: Clock attestation stale by 5000ms (max 30000ms)
+        '503':
+          description: Service unavailable
+
+  /security/generate-media-token:
+    post:
+      tags:
+        - JWT
+      summary: Generate JWT media token
+      description: |
+        Generates a JWT token for media session authentication (Zasian integration).
+        Token includes room metadata and participant information.
+      operationId: generateMediaToken
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - roomId
+                - identity
+                - participantName
+              properties:
+                roomId:
+                  type: string
+                  description: Unique room identifier
+                  example: test-room
+                identity:
+                  type: string
+                  description: User identity
+                  example: user123
+                participantName:
+                  type: string
+                  description: Display name for participant
+                  example: TestUser
+                metadata:
+                  type: object
+                  description: Additional media session metadata
+                  properties:
+                    codec:
+                      type: string
+                      example: vp9
+                    appData:
+                      type: object
+                      properties:
+                        role:
+                          type: string
+                          example: host
+      responses:
+        '200':
+          description: Token generated successfully
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  token:
+                    type: string
+                    description: JWT token string
+                    example: eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSJ9...
+                  expiresIn:
+                    type: integer
+                    description: Token expiration in seconds
+                    example: 3600
+        '400':
+          description: Invalid request parameters
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Internal server error
+
+  /security/jwt-verify:
+    post:
+      tags:
+        - JWT
+      summary: Verify JWT token
+      description: |
+        Validates JWT signature, expiration, and claims.
+        Includes JTI replay protection.
+      operationId: verifyToken
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JwtVerifyRequest'
+      responses:
+        '200':
+          description: Token verification result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JwtVerifyResponse'
+        '400':
+          description: Invalid token format
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /security/password-hash:
+    post:
+      tags:
+        - JWT
+      summary: Hash a user password
+      description: |
+        Generates a dedicated password hash inside the Aunsorm auth boundary.
+        The current implementation uses Argon2id with a native Aunsorm RNG salt.
+      operationId: hashPassword
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - password
+              properties:
+                password:
+                  type: string
+                  format: password
+                  example: supersecret123
+      responses:
+        '201':
+          description: Password hash generated
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - algorithm
+                  - hash
+                properties:
+                  algorithm:
+                    type: string
+                    example: argon2id
+                  hash:
+                    type: string
+                    example: $argon2id$v=19$m=19456,t=2,p=1$...
+        '400':
+          description: Invalid request payload
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /security/password-verify:
+    post:
+      tags:
+        - JWT
+      summary: Verify a user password against a stored hash
+      description: |
+        Verifies a plaintext password against a previously generated password hash.
+        Malformed or unsupported hashes return `valid=false` without leaking sensitive details.
+      operationId: verifyPasswordHash
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - password
+                - hash
+              properties:
+                password:
+                  type: string
+                  format: password
+                  example: supersecret123
+                hash:
+                  type: string
+                  example: $argon2id$v=19$m=19456,t=2,p=1$...
+      responses:
+        '200':
+          description: Password verification result
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - valid
+                  - algorithm
+                properties:
+                  valid:
+                    type: boolean
+                    example: true
+                  algorithm:
+                    type: string
+                    example: argon2id
+        '400':
+          description: Invalid request payload
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /sessions:
+    post:
+      tags:
+        - Sessions
+      summary: Create an application session key
+      description: |
+        Creates session key material for first-party applications such as MyeOffice.
+        The response contract is compatible with browser-server session signing flows.
+      operationId: createSession
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - room
+                - identity
+              properties:
+                room:
+                  type: string
+                  example: user-sessions
+                identity:
+                  type: string
+                  example: user-123
+                metadata:
+                  type: object
+                  additionalProperties: true
+      responses:
+        '201':
+          description: Session key material created
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - sessionId
+                  - key
+                properties:
+                  sessionId:
+                    type: string
+                    example: sess_user-123_abcd
+                  key:
+                    $ref: '#/components/schemas/SessionKey'
+        '400':
+          description: Invalid request payload
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /sessions/{sessionId}/keys:
+    post:
+      tags:
+        - Sessions
+      summary: Rotate a session key
+      operationId: rotateSessionKey
+      parameters:
+        - name: sessionId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Session key rotated
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - key
+                properties:
+                  key:
+                    $ref: '#/components/schemas/SessionKey'
+        '400':
+          description: Invalid session ID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /security/hmac-sign:
+    post:
+      tags:
+        - Sessions
+      summary: Sign data with HMAC-SHA256
+      operationId: hmacSign
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - data
+                - secret
+              properties:
+                data:
+                  type: string
+                secret:
+                  type: string
+                  description: Raw or base64/base64url-encoded HMAC key material
+      responses:
+        '200':
+          description: HMAC signature generated
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                  - signature
+                  - algorithm
+                properties:
+                  data:
+                    type: string
+                  signature:
+                    type: string
+                    description: Base64url-encoded HMAC signature
+                  algorithm:
+                    type: string
+                    example: hmac-sha256
+        '400':
+          description: Invalid request payload
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /security/hmac-verify:
+    post:
+      tags:
+        - Sessions
+      summary: Verify an HMAC-SHA256 signature
+      operationId: hmacVerify
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - data
+                - signature
+                - secret
+              properties:
+                data:
+                  type: string
+                signature:
+                  type: string
+                secret:
+                  type: string
+      responses:
+        '200':
+          description: HMAC verification result
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - valid
+                  - algorithm
+                properties:
+                  valid:
+                    type: boolean
+                  algorithm:
+                    type: string
+                    example: hmac-sha256
+
+  /security/encrypt:
+    post:
+      tags:
+        - JWT
+      summary: Encrypt a binary payload with AES-256-GCM
+      description: |
+        Encrypts a base64url payload using AES-256-GCM. Clients may pass session-derived
+        key material and optional AAD/session identifiers for HD audio datagram workflows.
+      operationId: encryptBinaryPayload
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - payload_b64
+                - key_material
+              properties:
+                payload_b64:
+                  type: string
+                  description: Base64url-encoded plaintext payload
+                key_material:
+                  type: string
+                  description: Raw or base64/base64url-encoded key material
+                aad_b64:
+                  type: string
+                  nullable: true
+                  description: Optional base64url-encoded additional authenticated data
+                session_id:
+                  type: string
+                  nullable: true
+                  description: Optional logical session identifier
+      responses:
+        '201':
+          description: Payload encrypted successfully
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - encrypted_payload_b64
+                  - iv_b64
+                  - auth_tag_b64
+                  - algorithm
+                properties:
+                  encrypted_payload_b64:
+                    type: string
+                  iv_b64:
+                    type: string
+                  auth_tag_b64:
+                    type: string
+                  algorithm:
+                    type: string
+                    example: aes-256-gcm
+                  session_id:
+                    type: string
+                    nullable: true
+        '400':
+          description: Invalid request payload
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /security/decrypt:
+    post:
+      tags:
+        - JWT
+      summary: Decrypt a binary payload with AES-256-GCM
+      description: |
+        Decrypts a base64url ciphertext previously produced by `/security/encrypt`.
+      operationId: decryptBinaryPayload
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - encrypted_payload_b64
+                - iv_b64
+                - auth_tag_b64
+                - key_material
+              properties:
+                encrypted_payload_b64:
+                  type: string
+                iv_b64:
+                  type: string
+                auth_tag_b64:
+                  type: string
+                key_material:
+                  type: string
+                aad_b64:
+                  type: string
+                  nullable: true
+                session_id:
+                  type: string
+                  nullable: true
+      responses:
+        '200':
+          description: Payload decrypted successfully
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - payload_b64
+                  - algorithm
+                properties:
+                  payload_b64:
+                    type: string
+                  algorithm:
+                    type: string
+                    example: aes-256-gcm
+                  session_id:
+                    type: string
+                    nullable: true
+        '400':
+          description: Invalid request payload or authentication failure
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /oauth/jwks.json:
+    get:
+      tags:
+        - OAuth 2.0
+      summary: Get JWKS public keys
+      description: |
+        Returns JSON Web Key Set (JWKS) containing public keys
+        for JWT signature verification.
+      operationId: getJwks
+      responses:
+        '200':
+          description: JWKS public keys
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  keys:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/JsonWebKey'
+
+  /oauth/begin-auth:
+    post:
+      tags:
+        - OAuth 2.0
+      summary: Begin OAuth 2.0 authorization
+      description: |
+        Initiates OAuth 2.0 authorization code flow with PKCE.
+        Returns authorization code for token exchange.
+      operationId: beginAuth
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - client_id
+                - code_challenge
+                - code_challenge_method
+              properties:
+                client_id:
+                  type: string
+                  description: OAuth client identifier
+                  example: aunsorm-cli
+                code_challenge:
+                  type: string
+                  description: PKCE code challenge (base64url)
+                  example: E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM
+                code_challenge_method:
+                  type: string
+                  enum: [S256, plain]
+                  description: PKCE challenge method
+                  example: S256
+                scope:
+                  type: string
+                  description: Space-separated OAuth scopes
+                  example: encrypt decrypt session:manage
+                redirect_uri:
+                  type: string
+                  description: OAuth callback URI
+                  example: https://auth-client.aunsorm.local/callback
+      responses:
+        '200':
+          description: Authorization initiated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code:
+                    type: string
+                    description: Authorization code
+                    example: auth_code_12345
+                  expires_in:
+                    type: integer
+                    description: Code expiration in seconds
+                    example: 300
+
+  /oauth/token:
+    post:
+      tags:
+        - OAuth 2.0
+      summary: Exchange authorization code for token
+      description: |
+        Exchanges authorization code for access token.
+        Verifies PKCE code_verifier.
+      operationId: exchangeToken
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - grant_type
+                - client_id
+                - code
+                - code_verifier
+              properties:
+                grant_type:
+                  type: string
+                  enum: [authorization_code]
+                  example: authorization_code
+                client_id:
+                  type: string
+                  example: aunsorm-cli
+                code:
+                  type: string
+                  description: Authorization code from /oauth/begin-auth
+                  example: auth_code_12345
+                code_verifier:
+                  type: string
+                  description: PKCE code verifier
+                  example: dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk
+      responses:
+        '200':
+          description: Access token issued
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  access_token:
+                    type: string
+                    example: eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSJ9...
+                  token_type:
+                    type: string
+                    example: Bearer
+                  expires_in:
+                    type: integer
+                    example: 3600
+                  scope:
+                    type: string
+                    example: encrypt decrypt session:manage
+
+  /oauth/introspect:
+    post:
+      tags:
+        - OAuth 2.0
+      summary: Introspect access token
+      description: Returns token metadata and validation status
+      operationId: introspectToken
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - token
+              properties:
+                token:
+                  type: string
+                  description: Access token to introspect
+      responses:
+        '200':
+          description: Token introspection result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  active:
+                    type: boolean
+                    example: true
+                  scope:
+                    type: string
+                    example: encrypt decrypt
+                  client_id:
+                    type: string
+                    example: aunsorm-cli
+                exp:
+                  type: integer
+                  example: 1761791358
+
+  /oauth/revoke:
+    post:
+      tags:
+        - OAuth 2.0
+      summary: Revoke access or refresh token
+      description: |
+        Revokes the provided OAuth token and triggers downstream revocation webhooks when
+        configured. Webhook deliveries include token metadata and client context so audit
+        pipelines can correlate revocations with the original session.
+      operationId: revokeToken
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - token
+              properties:
+                token:
+                  type: string
+                  description: Raw refresh or access token to revoke
+                  example: eyJhbGciOiJFZERTQSJ9.eyJzdWIiOiJhbGljZSJ9...
+                token_type_hint:
+                  type: string
+                  description: Optional hint to skip unnecessary validation work
+                  enum:
+                    - access_token
+                    - refresh_token
+      responses:
+        '200':
+          description: Token revoked (empty response body)
+        '400':
+          description: Invalid token or malformed request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /oauth/transparency:
+    get:
+      tags:
+        - OAuth 2.0
+      summary: Get transparency logs
+      description: Returns OAuth transaction audit logs
+      operationId: getTransparencyLogs
+      responses:
+        '200':
+          description: Transparency logs
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  logs:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        timestamp:
+                          type: string
+                          format: date-time
+                        event:
+                          type: string
+                        client_id:
+                          type: string
+
+components:
+  schemas:
+    JwtVerifyRequest:
+      type: object
+      required:
+        - token
+      properties:
+        token:
+          type: string
+          description: JWT token to verify
+          example: eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSJ9...
+        tokenPurpose:
+          type: string
+          nullable: true
+          description: Caller-declared replay partition purpose (e.g. quic-join, control-join)
+          example: quic-join
+        tokenIntent:
+          type: string
+          nullable: true
+          description: Intent hint used as purpose fallback (e.g. quic-replay-retry)
+          example: quic-replay-retry
+        transport:
+          type: string
+          nullable: true
+          description: Transport hint (e.g. quic, webtransport, ws)
+          example: quic
+        reconnectGraceMs:
+          type: integer
+          format: int64
+          nullable: true
+          minimum: 0
+          description: Optional QUIC replay grace window override in milliseconds
+          example: 2500
+
+    ReplayDiagnostics:
+      type: object
+      required:
+        - reason
+      properties:
+        jti:
+          type: string
+          nullable: true
+          example: 9a05c8cb00b52a2e79403e58d7f27b4e
+        sub:
+          type: string
+          nullable: true
+          example: user123
+        roomId:
+          type: string
+          nullable: true
+          example: test-room
+        purpose:
+          type: string
+          nullable: true
+          example: quic-join
+        transport:
+          type: string
+          nullable: true
+          example: quic
+        reason:
+          type: string
+          example: reconnect-grace-accepted
+
+    JwtVerifyResponse:
+      type: object
+      required:
+        - valid
+      properties:
+        valid:
+          type: boolean
+          example: true
+        payload:
+          allOf:
+            - $ref: '#/components/schemas/JwtPayload'
+          nullable: true
+        error:
+          type: string
+          nullable: true
+          example: null
+        replay:
+          allOf:
+            - $ref: '#/components/schemas/ReplayDiagnostics'
+          nullable: true
+
+    JwtPayload:
+      type: object
+      properties:
+        subject:
+          type: string
+          example: user123
+        audience:
+          type: string
+          description: >-
+            Audience claim reported as a comma-separated string; tokens with
+            multiple audiences list every value in issuance order.
+          example: "zasian-media, edge-ingest"
+        issuer:
+          type: string
+          example: https://aunsorm.local
+        expiration:
+          type: integer
+          format: int64
+          example: 1761791358
+        issuedAt:
+          type: integer
+          format: int64
+          nullable: true
+          example: 1761787758
+        notBefore:
+          type: integer
+          format: int64
+          nullable: true
+        relatedId:
+          type: string
+          nullable: true
+        jwtId:
+          type: string
+          nullable: true
+          example: 9a05c8cb00b52a2e79403e58d7f27b4e
+        extras:
+          type: object
+          nullable: true
+          additionalProperties: true
+          example:
+            roomId: test-room
+            participantName: TestUser
+
+    JsonWebKey:
+      type: object
+      properties:
+        kty:
+          type: string
+          example: OKP
+        use:
+          type: string
+          example: sig
+        kid:
+          type: string
+          example: demo-key
+        crv:
+          type: string
+          example: Ed25519
+        x:
+          type: string
+          description: Base64url encoded public key
+
+    SessionKey:
+      type: object
+      required:
+        - id
+        - material
+        - expiresAt
+      properties:
+        id:
+          type: integer
+          format: int32
+          example: 372549123
+        material:
+          type: string
+          description: Base64url-encoded 256-bit key material
+        expiresAt:
+          type: string
+          format: date-time
+
+    Error:
+      type: object
+      properties:
+        error:
+          type: string
+          example: Invalid request
+        message:
+          type: string
+          example: Missing required field 'token'
+        code:
+          type: string
+          example: BAD_REQUEST
+
+    RevocationWebhookEvent:
+      type: object
+      description: Payload delivered to revocation webhook subscribers
+      properties:
+        event:
+          type: string
+          example: token.revoked
+        timestampMs:
+          type: integer
+          format: int64
+          description: Event creation time in milliseconds since Unix epoch
+          example: 1734131605123
+        revocation:
+          $ref: '#/components/schemas/RevocationDetails'
+
+    RevocationDetails:
+      type: object
+      properties:
+        tokenHash:
+          type: string
+          description: SHA-256 hex digest of the revoked token or JTI
+          example: 0a5d33e34a0bb14f9f9c1f0b5c5f67e4c0c8336c2b8f71f7e7f7c6e9c6a4b3d5
+        tokenType:
+          type: string
+          enum: [access_token, refresh_token]
+          description: Token category being revoked
+        revoked:
+          type: boolean
+          example: true
+        clientId:
+          type: string
+          nullable: true
+          description: OAuth client identifier if available
+          example: demo-client
+        client:
+          $ref: '#/components/schemas/RevocationClientContext'
+        revokedAtMs:
+          type: integer
+          format: int64
+          description: Timestamp matching the top-level event time
+          example: 1734131605123
+
+    RevocationClientContext:
+      type: object
+      description: Client/session context attached to the revoked token
+      properties:
+        id:
+          type: string
+          description: OAuth client identifier
+          example: demo-client
+        subject:
+          type: string
+          nullable: true
+          description: Subject associated with the token
+          example: alice
+        role:
+          type: string
+          nullable: true
+          description: Role granted for the session
+          example: user
+        scope:
+          type: string
+          nullable: true
+          description: Space-delimited scopes issued with the token
+          example: read write
+        mfaVerified:
+          type: boolean
+          nullable: true
+          description: Whether MFA was verified when the token was issued
+          example: false
+
+    Http3Capabilities:
+      type: object
+      required: [enabled, status, alt_svc_port, alt_svc_max_age, datagrams]
+      properties:
+        enabled: {type: boolean}
+        status: {type: string, enum: [active, feature_disabled]}
+        alt_svc_port: {type: integer, nullable: true, minimum: 0, maximum: 65535}
+        alt_svc_max_age: {type: integer, nullable: true, minimum: 0}
+        datagrams:
+          type: object
+          required: [supported, max_payload_bytes, channels, audio_profile, notes]
+          properties:
+            supported: {type: boolean}
+            max_payload_bytes: {type: integer, nullable: true, example: 1150}
+            channels:
+              type: array
+              items:
+                type: object
+                required: [channel, label, purpose]
+                properties:
+                  channel: {type: integer, minimum: 0, maximum: 3}
+                  label: {type: string}
+                  purpose: {type: string}
+            audio_profile:
+              type: object
+              nullable: true
+              required: [channel, sample_rate_hz, channels, sample_format, frame_samples, frame_duration_ms, fragmentation]
+              properties:
+                channel: {type: integer, enum: [3]}
+                sample_rate_hz: {type: integer, enum: [96000]}
+                channels: {type: integer, enum: [1]}
+                sample_format: {type: string, enum: [pcm_s16le]}
+                frame_samples: {type: integer, enum: [960]}
+                frame_duration_ms: {type: integer, enum: [10]}
+                fragmentation: {type: string}
+            notes: {type: string, nullable: true}
+
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: JWT access token from /oauth/token
+
+security:
+  - BearerAuth: []

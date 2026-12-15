@@ -1,0 +1,43 @@
+{
+  "limit": 0.22507907903927651,
+  "scaled_energy": {
+    "100": 0.01428649647671392,
+    "1000": 0.08975688940172205,
+    "10000": 0.16767906860116685,
+    "100000": 0.20380676598618228,
+    "1000000": 0.2175904069066434
+  },
+  "simulation": {
+    "seed": 20261214,
+    "samples_per_block": 256,
+    "calibration_blocks": 512,
+    "holdout_blocks_per_case": 128,
+    "nominal_alpha": 0.05,
+    "thresholds": {
+      "fft": 2.7940811575244426,
+      "fresnel": 2.971031328356676
+    },
+    "detections": {
+      "null": {
+        "fft": 7,
+        "fresnel": 4
+      },
+      "dc_bias": {
+        "fft": 122,
+        "fresnel": 2
+      },
+      "periodic": {
+        "fft": 118,
+        "fresnel": 9
+      },
+      "matched_fresnel": {
+        "fft": 10,
+        "fresnel": 125
+      },
+      "off_grid_fresnel": {
+        "fft": 18,
+        "fresnel": 19
+      }
+    }
+  }
+}
