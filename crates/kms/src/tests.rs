@@ -1165,39 +1165,13 @@ fn bound_local_restore_commits_only_the_approved_backup_and_target() {
         BOUND_LOCAL_RESTORE_OPERATION,
     };
 
+    use sha2::{Digest as _, Sha256};
+
     let signer = SigningKey::from_bytes(&[0x34; 32]);
     let second = SigningKey::from_bytes(&[0x37; 32]);
     let encryption_key = [9; 32];
-    let make_backup = |seed: u8| {
-        let document = serde_json::json!({
-            "version": 2,
-            "keys": [{
-                "id": "jwt-sign",
-                "purpose": "ed25519-sign",
-                "material": STANDARD.encode([seed; 32]),
-                "metadata": {
-                    "approvals": {
-                        "required": 2,
-                        "signers": [
-                            { "id": "fixture", "public_key": STANDARD.encode(signer.verifying_key().to_bytes()) },
-                            { "id": "fixture-two", "public_key": STANDARD.encode(second.verifying_key().to_bytes()) }
-                        ]
-                    }
-                }
-            }]
-        });
-        let metadata = BackupMetadata::new(OffsetDateTime::UNIX_EPOCH, vec!["jwt-sign".into()], 2);
-        EncryptedBackup::seal(
-            &serde_json::to_vec(&document).unwrap(),
-            &encryption_key,
-            metadata,
-        )
-        .unwrap()
-        .to_bytes()
-        .unwrap()
-    };
-    let before = make_backup(0x35);
-    let intended = make_backup(0x36);
+    let before = make_bound_restore_backup(0x35, &signer, &second, &encryption_key);
+    let intended = make_bound_restore_backup(0x36, &signer, &second, &encryption_key);
     let mut file = NamedTempFile::new().unwrap();
     file.write_all(&before).unwrap();
     file.flush().unwrap();
@@ -1205,9 +1179,16 @@ fn bound_local_restore_commits_only_the_approved_backup_and_target() {
     let config = || KmsConfig::local_only_with_key(file.path(), &encryption_key).unwrap();
     let client = KmsClient::from_config_for_bound_restore(config(), target).unwrap();
     let separate = KmsClient::from_config_for_bound_restore(config(), [0x22; 16]).unwrap();
+    let pinned = KmsClient::from_config_for_pinned_local_restore(
+        config(),
+        target,
+        Sha256::digest(&intended).into(),
+    )
+    .unwrap();
+    assert!(KmsClient::from_config_for_pinned_local_restore(config(), target, [0; 32]).is_err());
     let expiry = OffsetDateTime::now_utc().unix_timestamp() + 120;
-    let approve = |deadline| {
-        let message = bound_local_restore_message(&target, &intended, deadline);
+    let approve = |backup: &[u8], deadline| {
+        let message = bound_local_restore_message(&target, backup, deadline);
         ApprovalBundle::new(
             BOUND_LOCAL_RESTORE_OPERATION,
             [("fixture", &signer), ("fixture-two", &second)]
@@ -1217,7 +1198,7 @@ fn bound_local_restore_commits_only_the_approved_backup_and_target() {
             None,
         )
     };
-    let approval = approve(expiry);
+    let approval = approve(&intended, expiry);
     let expired = expiry - 121;
     let descriptor = KeyDescriptor::new(BackendLocator::new(BackendKind::Local, "jwt-sign"));
     assert!(matches!(
@@ -1225,7 +1206,12 @@ fn bound_local_restore_commits_only_the_approved_backup_and_target() {
         Err(crate::KmsError::Approval(message)) if message == "this client requires bound local restore"
     ));
     assert!(client
-        .restore_local_backup_bound(&intended, &encryption_key, expired, &approve(expired))
+        .restore_local_backup_bound(
+            &intended,
+            &encryption_key,
+            expired,
+            &approve(&intended, expired)
+        )
         .is_err());
     let prior = client.key_kid(&descriptor).unwrap();
     assert!(client
@@ -1243,4 +1229,92 @@ fn bound_local_restore_commits_only_the_approved_backup_and_target() {
         .restore_local_backup_bound(&intended, &encryption_key, expiry, &approval)
         .unwrap();
     assert_ne!(client.key_kid(&descriptor).unwrap(), prior);
+    check_pinned_local_restore(
+        &pinned,
+        &before,
+        &intended,
+        &encryption_key,
+        expiry,
+        &approve,
+    );
+    assert_eq!(
+        pinned.key_kid(&descriptor).unwrap(),
+        client.key_kid(&descriptor).unwrap()
+    );
+}
+
+fn make_bound_restore_backup(
+    seed: u8,
+    signer: &SigningKey,
+    second: &SigningKey,
+    encryption_key: &[u8; 32],
+) -> Vec<u8> {
+    let document = serde_json::json!({
+        "version": 2,
+        "keys": [{
+            "id": "jwt-sign",
+            "purpose": "ed25519-sign",
+            "material": STANDARD.encode([seed; 32]),
+            "metadata": {
+                "approvals": {
+                    "required": 2,
+                    "signers": [
+                        { "id": "fixture", "public_key": STANDARD.encode(signer.verifying_key().to_bytes()) },
+                        { "id": "fixture-two", "public_key": STANDARD.encode(second.verifying_key().to_bytes()) }
+                    ]
+                }
+            }
+        }]
+    });
+    let metadata = BackupMetadata::new(OffsetDateTime::UNIX_EPOCH, vec!["jwt-sign".into()], 2);
+    EncryptedBackup::seal(
+        &serde_json::to_vec(&document).unwrap(),
+        encryption_key,
+        metadata,
+    )
+    .unwrap()
+    .to_bytes()
+    .unwrap()
+}
+
+fn check_pinned_local_restore(
+    pinned: &KmsClient,
+    before: &[u8],
+    intended: &[u8],
+    encryption_key: &[u8; 32],
+    expiry: i64,
+    approve: &impl Fn(&[u8], i64) -> crate::ApprovalBundle,
+) {
+    let approval = approve(intended, expiry);
+    let descriptor = KeyDescriptor::new(BackendLocator::new(BackendKind::Local, "jwt-sign"));
+    assert!(matches!(
+        pinned.restore_local_backup_with_approvals(intended, encryption_key, &approval),
+        Err(crate::KmsError::Approval(message)) if message == "this client requires bound local restore"
+    ));
+    let prior_pinned = pinned.key_kid(&descriptor).unwrap();
+    assert!(matches!(
+        pinned.restore_local_backup_bound(before, encryption_key, expiry, &approve(before, expiry)),
+        Err(crate::KmsError::Approval(message)) if message == "encrypted backup does not match the independent restore digest"
+    ));
+    assert!(pinned
+        .restore_local_backup_bound(intended, encryption_key, expiry, &approve(before, expiry))
+        .is_err());
+    assert_eq!(pinned.key_kid(&descriptor).unwrap(), prior_pinned);
+    pinned
+        .restore_local_backup_bound(intended, encryption_key, expiry, &approval)
+        .unwrap();
+}
+
+#[test]
+fn bound_local_restore_approval_message_keeps_v2_encoding() {
+    let bytes = crate::bound_local_restore_message(&[1; 16], b"backup fixture", 1_700_000_000);
+    assert_eq!(
+        hex::encode(bytes),
+        concat!(
+            "41756e736f726d2f4b4d532f6c6f63616c2d726573746f72652d617070726f76616c2f763200",
+            "01010101010101010101010101010101",
+            "000000006553f100",
+            "a7b6eee186ba2958474c4b9d819bb5c7d367630488bd256a47b4e87e0ea375d7",
+        ),
+    );
 }
