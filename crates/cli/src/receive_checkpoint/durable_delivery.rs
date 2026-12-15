@@ -102,17 +102,38 @@ fn key_error() -> CliError {
     reject("could not seal or authenticate private receive outbox record")
 }
 
-fn read_record(path: &Path, key: &OutboxKey, context: OutboxContext) -> CliResult<Record> {
-    let file = File::open(path)?;
+fn read_record(
+    directory: &File,
+    key: &OutboxKey,
+    context: OutboxContext,
+) -> CliResult<Option<Record>> {
+    let file = match openat(
+        directory,
+        STATE,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        Mode::empty(),
+    ) {
+        Ok(fd) => File::from(fd),
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(error) => return Err(io::Error::from(error).into()),
+    };
     let meta = file.metadata()?;
-    if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o077 != 0 {
-        return Err(reject("receive outbox requires a private regular file"));
+    if !meta.is_file()
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || meta.nlink() != 1
+        || meta.mode() & 0o077 != 0
+    {
+        return Err(reject(
+            "receive outbox requires a private owner-controlled regular file",
+        ));
     }
     let mut bytes = Vec::new();
     file.take((MAX_ENVELOPE_BYTES + 1) as u64)
         .read_to_end(&mut bytes)?;
     let record = receive_outbox::open(key, context, &bytes).map_err(|_| key_error())?;
-    serde_json::from_slice(&record).map_err(|_| reject("invalid private receive outbox record"))
+    serde_json::from_slice(&record)
+        .map(Some)
+        .map_err(|_| reject("invalid private receive outbox record"))
 }
 
 fn store_record(
@@ -175,6 +196,11 @@ pub fn run_durable(args: &DurableArgs, strict: bool) -> CliResult<()> {
     } else {
         (LockedDirectory::open(&args.checkpoint_dir)?, None)
     };
+    if dir.lock.metadata()?.uid() != rustix::process::geteuid().as_raw() {
+        return Err(reject(
+            "receive outbox requires an owner-controlled directory",
+        ));
+    }
     let path = dir.path.join(STATE);
     if ratchet_snapshot::exists(&dir.state_path())? {
         return Err(reject(
@@ -191,13 +217,10 @@ pub fn run_durable(args: &DurableArgs, strict: bool) -> CliResult<()> {
         .try_into()
         .map_err(|_| invalid_data())?;
     let context = OutboxContext::new(session, digest_bytes, strict);
-    let current = if ratchet_snapshot::exists(&path)? {
-        let record = read_record(&path, &key, context)?;
+    let current = read_record(&dir.lock, &key, context)?;
+    if let Some(record) = &current {
         record.checkpoint.to_ratchet(session, strict, &digest)?;
-        Some(record)
-    } else {
-        None
-    };
+    }
 
     match &args.command {
         Action::Stage(stage_args) => {
