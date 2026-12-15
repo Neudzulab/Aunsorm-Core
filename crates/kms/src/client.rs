@@ -20,11 +20,17 @@ use crate::local::LocalBackend;
 use crate::pkcs11::Pkcs11Backend;
 use crate::RotationEvent;
 
+#[derive(Clone, Copy)]
+struct LocalRestoreScope {
+    target: [u8; 16],
+    expected_backup_sha256: Option<[u8; 32]>,
+}
+
 /// KMS backend'leri üzerinde ortak operasyonları gerçekleştiren istemci.
 pub struct KmsClient {
     strict: bool,
     allow_fallback: bool,
-    restore_target: Option<[u8; 16]>,
+    restore_scope: Option<LocalRestoreScope>,
     local: Option<Mutex<LocalBackend>>,
     #[cfg(feature = "kms-gcp")]
     gcp: Option<GcpBackend>,
@@ -46,10 +52,19 @@ pub fn bound_local_restore_message(
     encrypted_backup: &[u8],
     expires_at: i64,
 ) -> Vec<u8> {
+    let backup_sha256 = Sha256::digest(encrypted_backup).into();
+    bound_local_restore_message_for_digest(target, &backup_sha256, expires_at)
+}
+
+fn bound_local_restore_message_for_digest(
+    target: &[u8; 16],
+    backup_sha256: &[u8; 32],
+    expires_at: i64,
+) -> Vec<u8> {
     let mut message = b"Aunsorm/KMS/local-restore-approval/v2\0".to_vec();
     message.extend_from_slice(target);
     message.extend_from_slice(&expires_at.to_be_bytes());
-    message.extend_from_slice(&Sha256::digest(encrypted_backup));
+    message.extend_from_slice(backup_sha256);
     message
 }
 
@@ -86,7 +101,7 @@ impl KmsClient {
         Ok(Self {
             strict: config.strict,
             allow_fallback: config.allow_fallback,
-            restore_target: None,
+            restore_scope: None,
             local,
             #[cfg(feature = "kms-gcp")]
             gcp,
@@ -110,7 +125,40 @@ impl KmsClient {
             ));
         }
         let mut client = Self::from_config(config)?;
-        client.restore_target = Some(target);
+        client.restore_scope = Some(LocalRestoreScope {
+            target,
+            expected_backup_sha256: None,
+        });
+        Ok(client)
+    }
+
+    /// Require both bound multi-party approval and an exact backup digest
+    /// chosen by an independent, trusted recovery process. The expected
+    /// SHA-256 must be provisioned outside the backup, restore request, and
+    /// approval bundle. Never compute it from the candidate at restore time.
+    ///
+    /// The client does not discover the newest backup, update the pin, or
+    /// persist replay state. A stale pin remains stale; the operator must
+    /// maintain its freshness independently.
+    ///
+    /// # Errors
+    /// Rejects an all-zero digest, missing local store, zero target ID or
+    /// invalid backend configuration.
+    pub fn from_config_for_pinned_local_restore(
+        config: KmsConfig,
+        target: [u8; 16],
+        expected_backup_sha256: [u8; 32],
+    ) -> Result<Self> {
+        if expected_backup_sha256 == [0; 32] {
+            return Err(KmsError::Approval(
+                "independent local restore backup digest is not configured".into(),
+            ));
+        }
+        let mut client = Self::from_config_for_bound_restore(config, target)?;
+        client.restore_scope = Some(LocalRestoreScope {
+            target,
+            expected_backup_sha256: Some(expected_backup_sha256),
+        });
         Ok(client)
     }
 
@@ -329,7 +377,7 @@ impl KmsClient {
         encryption_key: &[u8; 32],
         approvals: &ApprovalBundle,
     ) -> Result<()> {
-        if self.restore_target.is_some() {
+        if self.restore_scope.is_some() {
             return Err(KmsError::Approval(
                 "this client requires bound local restore".into(),
             ));
@@ -360,7 +408,7 @@ impl KmsClient {
         expires_at: i64,
         approvals: &ApprovalBundle,
     ) -> Result<()> {
-        let target = self.restore_target.ok_or_else(|| {
+        let scope = self.restore_scope.ok_or_else(|| {
             KmsError::Approval("bound local restore target is not configured".into())
         })?;
         let mut backend = self.require_local()?;
@@ -378,8 +426,17 @@ impl KmsClient {
         let policy = self.aggregate_local_policy(&backend)?.ok_or_else(|| {
             KmsError::Approval("approval policy required for bound local restore".into())
         })?;
+        let backup_sha256: [u8; 32] = Sha256::digest(encrypted).into();
+        if scope
+            .expected_backup_sha256
+            .is_some_and(|expected| expected != backup_sha256)
+        {
+            return Err(KmsError::Approval(
+                "encrypted backup does not match the independent restore digest".into(),
+            ));
+        }
         approvals.verify_bound_restore(
-            &bound_local_restore_message(&target, encrypted, expires_at),
+            &bound_local_restore_message_for_digest(&scope.target, &backup_sha256, expires_at),
             &policy,
         )?;
         let restored = LocalBackend::from_encrypted_bytes(encrypted, encryption_key)?;
