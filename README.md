@@ -21,11 +21,11 @@ You need Git, Rust 1.89 or newer, and a native build toolchain. These commands r
 git clone https://github.com/Neudzulab/Aunsorm-Core.git
 cd Aunsorm-Core
 cargo run --locked -p aunsorm-cli -- --help
-cargo run --locked -p aunsorm-cli -- pq-status
+cargo run --locked -p aunsorm-cli -- pq status
 cargo test --locked -p aunsorm-packet --lib
 ```
 
-Follow the [CLI encryption and decryption example](crates/cli/README.md#kullan%C4%B1m) to try a file round-trip. Use disposable data first and keep passwords out of command arguments. `pq-status` reports what this build provides; it does not show that a connection or application is post-quantum protected. To compile all workspace packages, run `cargo build --workspace --locked`.
+Follow the [CLI encryption and decryption example](crates/cli/README.md#kullan%C4%B1m) to try a file round-trip. Use disposable data first and keep passwords out of command arguments. `pq status` reports what this build provides; it does not show that a connection or application is post-quantum protected. To compile all workspace packages, run `cargo build --workspace --locked`.
 
 ## Security boundaries
 
