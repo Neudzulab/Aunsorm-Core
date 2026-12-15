@@ -10,6 +10,7 @@ use aunsorm_jwt::calibration_v2::ExpectedCalibrationV2;
 use aunsorm_jwt::{Ed25519PublicKey, Jwk};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::Serialize;
+use zeroize::Zeroizing;
 
 use crate::{decode_org_salt, CliError, CliResult};
 
@@ -25,8 +26,19 @@ pub struct Args {
     #[arg(long)]
     tenant: String,
     /// Ayrı yapılandırmadan alınan kuruluş tuzu (standart Base64)
-    #[arg(long)]
-    org_salt: String,
+    #[arg(
+        long,
+        conflicts_with = "org_salt_file",
+        required_unless_present = "org_salt_file"
+    )]
+    org_salt: Option<String>,
+    /// Kuruluş tuzunu içeren, erişimi kısıtlı dosya (standart Base64)
+    #[arg(
+        long,
+        conflicts_with = "org_salt",
+        required_unless_present = "org_salt"
+    )]
+    org_salt_file: Option<PathBuf>,
     /// Beklenen kalibrasyon metni
     #[arg(
         long,
@@ -82,7 +94,21 @@ fn check(args: &Args, now: SystemTime) -> CliResult<VerifiedContext> {
     if URL_SAFE_NO_PAD.encode(&tenant) != args.tenant {
         return Err(invalid("tenant must be canonical unpadded Base64URL"));
     }
-    let org_salt = decode_org_salt(&args.org_salt)?;
+    let org_salt = if let Some(path) = args.org_salt_file.as_deref() {
+        // V2 allows at most 4096 decoded bytes. Allow bounded line endings as well.
+        let encoded = Zeroizing::new(read_bounded(path, 5504)?);
+        let value = std::str::from_utf8(&encoded)
+            .map_err(|_| invalid("V2 organization salt file must be UTF-8"))?;
+        Zeroizing::new(
+            decode_org_salt(value).map_err(|_| invalid("V2 organization salt file is invalid"))?,
+        )
+    } else {
+        Zeroizing::new(decode_org_salt(
+            args.org_salt
+                .as_deref()
+                .ok_or(CliError::MissingParam("org_salt"))?,
+        )?)
+    };
     // Bound file input before normalization, as with the core V2 API.
     let note = if let Some(path) = args.calib_file.as_deref() {
         Cow::Owned(

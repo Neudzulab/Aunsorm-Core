@@ -16,6 +16,7 @@ fn calibration_v2_assertion_binds_signer_scope_version_and_context() {
     let dir = tempfile::tempdir().expect("fixture directory");
     let key_path = dir.path().join("authority.json");
     let assertion_path = dir.path().join("context.jwt");
+    let salt_path = dir.path().join("salt.b64");
     let authority = Ed25519KeyPair::from_seed("synthetic-key", [5; 32]).expect("fixture key");
     fs::write(
         &key_path,
@@ -53,33 +54,51 @@ fn calibration_v2_assertion_binds_signer_scope_version_and_context() {
         )
         .expect("save fixture");
     };
-    let command = |note: &str| {
+    let command = |note: &str, from_file: bool| {
         let mut cmd = cargo_bin_cmd!("aunsorm-cli");
         cmd.args(["calib", "verify-v2-context", "--issuer-key"])
             .arg(&key_path)
             .args(["--issuer", issuer, "--tenant"])
-            .arg(URL_SAFE_NO_PAD.encode(tenant))
-            .arg("--org-salt")
-            .arg(STANDARD.encode(salt))
-            .args(["--calib-text", note, "--assertion"])
+            .arg(URL_SAFE_NO_PAD.encode(tenant));
+        if from_file {
+            cmd.arg("--org-salt-file").arg(&salt_path);
+        } else {
+            cmd.arg("--org-salt").arg(STANDARD.encode(salt));
+        }
+        cmd.args(["--calib-text", note, "--assertion"])
             .arg(&assertion_path);
         cmd
     };
     let no_result = predicate::str::is_empty();
     write(&signer, valid.clone());
-    let invoked = command(note).assert().success();
+    let invoked = command(note, false).assert().success();
     let result: serde_json::Value =
         serde_json::from_slice(&invoked.get_output().stdout).expect("verified result");
     assert_eq!(
         result,
         json!({"version": 2, "context_commitment": commitment})
     );
-    command("different context")
+    fs::write(&salt_path, format!("{}\n", STANDARD.encode(salt))).expect("save salt");
+    command(note, true)
+        .assert()
+        .success()
+        .stdout(invoked.get_output().stdout.clone());
+    command(note, true)
+        .arg("--org-salt")
+        .arg(STANDARD.encode(salt))
+        .assert()
+        .failure()
+        .stdout(no_result);
+    fs::write(&salt_path, b"!not-a-salt!").expect("invalid fixture");
+    command(note, true).assert().failure().stdout(no_result);
+    fs::write(&salt_path, "A".repeat(5505)).expect("oversized fixture");
+    command(note, true).assert().failure().stdout(no_result);
+    command("different context", false)
         .assert()
         .failure()
         .stdout(no_result);
     write(&other_signer, valid.clone());
-    command(note).assert().failure().stdout(no_result);
+    command(note, false).assert().failure().stdout(no_result);
 
     let mut other_tenant = valid.clone();
     other_tenant.subject = Some(URL_SAFE_NO_PAD.encode(b"other tenant"));
@@ -111,6 +130,6 @@ fn calibration_v2_assertion_binds_signer_scope_version_and_context() {
         long_lived,
     ] {
         write(&signer, case);
-        command(note).assert().failure().stdout(no_result);
+        command(note, false).assert().failure().stdout(no_result);
     }
 }
