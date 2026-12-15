@@ -4,7 +4,9 @@ use aunsorm_cli::receive_outbox::{self, OutboxContext, OutboxKey, MAX_ENVELOPE_B
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use clap::Subcommand;
 use rand_core::RngCore as _;
+use rustix::fs::{openat, Mode, OFlags};
 use std::os::unix::fs::DirBuilderExt as _;
+use subtle::ConstantTimeEq as _;
 use zeroize::ZeroizeOnDrop;
 
 pub(super) const STATE: &str = "receive-outbox-v1.bin";
@@ -38,6 +40,13 @@ enum Action {
         /// Write plaintext to a new private file instead of stdout.
         #[arg(long)]
         output: Option<PathBuf>,
+    },
+    /// Verify an already published file without writing or acknowledging delivery.
+    VerifyDelivery {
+        #[arg(long)]
+        receipt: String,
+        #[arg(long)]
+        output: PathBuf,
     },
     Ack {
         #[arg(long)]
@@ -216,6 +225,10 @@ pub fn run_durable(args: &DurableArgs, strict: bool) -> CliResult<()> {
         Action::Deliver { receipt, output } => {
             deliver(current, receipt, output.as_deref(), &dir.path)?;
         }
+        Action::VerifyDelivery { receipt, output } => {
+            let bytes = pending_bytes(current, receipt)?;
+            verify_delivery(output, &dir.path, &bytes)?;
+        }
         Action::Ack { receipt } => {
             let receipt = parse_receipt(receipt)?;
             let mut record = current.ok_or_else(|| reject("receive outbox is not initialized"))?;
@@ -251,16 +264,7 @@ fn deliver(
     output: Option<&Path>,
     checkpoint: &Path,
 ) -> CliResult<()> {
-    let receipt = parse_receipt(receipt)?;
-    let pending = current
-        .and_then(|record| record.pending)
-        .filter(|pending| pending.receipt == receipt)
-        .ok_or_else(|| reject("no matching pending delivery"))?;
-    let bytes = Zeroizing::new(
-        STANDARD
-            .decode(&pending.payload_base64)
-            .map_err(|_| reject("invalid private pending payload"))?,
-    );
+    let bytes = pending_bytes(current, receipt)?;
     if let Some(path) = output {
         return publish_delivery(path, checkpoint, &bytes);
     }
@@ -270,12 +274,26 @@ fn deliver(
     Ok(())
 }
 
-// The consumer owns this file and must explicitly acknowledge the receipt.
-fn publish_delivery(path: &Path, checkpoint: &Path, bytes: &[u8]) -> CliResult<()> {
+fn pending_bytes(current: Option<Record>, receipt: &str) -> CliResult<Zeroizing<Vec<u8>>> {
+    let receipt = parse_receipt(receipt)?;
+    let pending = current
+        .and_then(|record| record.pending)
+        .filter(|pending| pending.receipt == receipt)
+        .ok_or_else(|| reject("no matching pending delivery"))?;
+    STANDARD
+        .decode(&pending.payload_base64)
+        .map(Zeroizing::new)
+        .map_err(|_| reject("invalid private pending payload"))
+}
+
+fn delivery_destination<'a>(
+    path: &'a Path,
+    checkpoint: &Path,
+) -> CliResult<(PathBuf, &'a std::ffi::OsStr, File)> {
     let leaf = path
         .file_name()
         .filter(|name| *name != "-")
-        .ok_or_else(|| reject("delivery requires a new output file name"))?;
+        .ok_or_else(|| reject("delivery requires an output file name"))?;
     let parent = path
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
@@ -288,6 +306,12 @@ fn publish_delivery(path: &Path, checkpoint: &Path, bytes: &[u8]) -> CliResult<(
     }
     let directory = File::open(&parent)?;
     validate_directory(&directory.metadata()?)?;
+    Ok((parent, leaf, directory))
+}
+
+// The consumer owns this file and must explicitly acknowledge the receipt.
+fn publish_delivery(path: &Path, checkpoint: &Path, bytes: &[u8]) -> CliResult<()> {
+    let (parent, leaf, directory) = delivery_destination(path, checkpoint)?;
     let mut file = tempfile::NamedTempFile::new_in(&parent)?;
     file.as_file_mut().write_all(bytes)?;
     file.as_file().sync_all()?;
@@ -295,6 +319,46 @@ fn publish_delivery(path: &Path, checkpoint: &Path, bytes: &[u8]) -> CliResult<(
         .map_err(|err| err.error)?;
     directory
         .sync_all()
+        .map_err(CliError::SnapshotDurabilityUnconfirmed)?;
+    Ok(())
+}
+
+fn verify_delivery(path: &Path, checkpoint: &Path, expected: &[u8]) -> CliResult<()> {
+    const MISMATCH: &str = "existing delivery does not match the pending receipt";
+    let (_, leaf, dir) = delivery_destination(path, checkpoint)?;
+    let uid = rustix::process::geteuid().as_raw();
+    if dir.metadata()?.uid() != uid {
+        return Err(reject(
+            "delivery verification requires an owner-controlled directory",
+        ));
+    }
+    // Anchor to the validated directory. Nonblocking prevents hangs on special files.
+    let fd = openat(
+        &dir,
+        leaf,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)?;
+    let mut file = File::from(fd);
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.uid() != uid || meta.nlink() != 1 || meta.mode() & 0o077 != 0 {
+        return Err(reject(
+            "delivery verification requires a private regular file without aliases",
+        ));
+    }
+    if meta.len() != expected.len() as u64 {
+        return Err(reject(MISMATCH));
+    }
+    let mut actual = Zeroizing::new(vec![0; expected.len()]);
+    file.read_exact(&mut actual)?;
+    let mut extra = Zeroizing::new([0u8; 1]);
+    if file.read(&mut extra[..])? != 0 || !bool::from(actual.as_slice().ct_eq(expected)) {
+        return Err(reject(MISMATCH));
+    }
+    file.sync_all()
+        .map_err(CliError::SnapshotDurabilityUnconfirmed)?;
+    dir.sync_all()
         .map_err(CliError::SnapshotDurabilityUnconfirmed)?;
     Ok(())
 }
