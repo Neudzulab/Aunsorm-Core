@@ -28,6 +28,7 @@ mod approval;
 #[cfg(feature = "kms-azure")]
 mod azure;
 mod backup;
+mod checkpoint;
 mod client;
 mod config;
 mod error;
@@ -60,6 +61,7 @@ pub use approval::{ApprovalBundle, ApprovalPolicy, ApprovalSignature};
 #[cfg(feature = "kms-mlkem-seed")]
 pub use aunsorm_pqc::experimental_mlkem::{SeedAlgorithm, SeedKey};
 pub use backup::{BackupMetadata, EncryptedBackup};
+pub use checkpoint::LocalRestoreCheckpoint;
 pub use client::{bound_local_restore_message, KmsClient, BOUND_LOCAL_RESTORE_OPERATION};
 #[cfg(feature = "kms-azure")]
 pub use config::{AzureBackendConfig, AzureKeyConfig};

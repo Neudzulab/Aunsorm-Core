@@ -181,3 +181,14 @@ and backups, verify freshness independently, and reconcile the persisted
 store separately. This is neither single-use authorization nor proof of
 the latest backup. Clients using the original constructor keep their
 legacy behavior; do not use that legacy path when bound approval is required.
+
+An opt-in local restore can also require a recovery-authority checkpoint.
+Sign `LocalRestoreCheckpoint::signing_message` over the destination, backup
+generation, encrypted backup digest and expiry. Open the recovery client
+with `KmsClient::from_config_for_checkpointed_local_restore`. The destination,
+current expected generation and authority verification key must come from a
+trusted source independent of the checkpoint, backup and approval bundle.
+The authority must not be one of the current store's restore approval keys.
+The existing bound multi-party approval is still required, and the restore
+must commit before both deadlines. Keep the current generation in an external
+recovery authority; this client does not persist it or consume checkpoints.
