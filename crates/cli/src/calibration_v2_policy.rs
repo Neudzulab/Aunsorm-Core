@@ -10,6 +10,7 @@ use aunsorm_jwt::calibration_v2::ExpectedCalibrationV2;
 use aunsorm_jwt::{Ed25519PublicKey, Jwk};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::Serialize;
+use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 
 use crate::{decode_org_salt, CliError, CliResult};
@@ -19,6 +20,9 @@ pub struct Args {
     /// Önceden güvenilen ve yalnızca bu amaç için ayrılmış Ed25519 public JWK
     #[arg(long)]
     issuer_key: PathBuf,
+    /// Güvenilen Ed25519 açık anahtarının 32 ham baytının SHA-256 özeti (64 hex karakter)
+    #[arg(long)]
+    issuer_key_sha256: Option<String>,
     /// Güvenilen imzalayıcı kimliği
     #[arg(long)]
     issuer: String,
@@ -127,6 +131,17 @@ fn check(args: &Args, now: SystemTime) -> CliResult<VerifiedContext> {
     let jwk: Jwk = serde_json::from_slice(&read_bounded(&args.issuer_key, 4096)?)?;
     let key =
         Ed25519PublicKey::from_jwk(&jwk).map_err(|_| invalid("invalid V2 assertion issuer key"))?;
+    if let Some(pin) = args.issuer_key_sha256.as_deref() {
+        let mut expected_pin = [0_u8; 32];
+        hex::decode_to_slice(pin, &mut expected_pin)
+            .map_err(|_| invalid("V2 issuer key SHA-256 pin must be 64 hex characters"))?;
+        let actual_pin: [u8; 32] = Sha256::digest(key.verifying_key().as_bytes()).into();
+        if expected_pin != actual_pin {
+            return Err(invalid(
+                "V2 issuer key does not match the configured SHA-256 pin",
+            ));
+        }
+    }
     let bytes = read_bounded(&args.assertion, 8192)?;
     let token = std::str::from_utf8(&bytes).map_err(|_| invalid("V2 assertion must be UTF-8"))?;
     let verified = expected

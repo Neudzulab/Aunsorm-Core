@@ -10,6 +10,7 @@ use base64::{
 };
 use predicates::prelude::*;
 use serde_json::json;
+use sha2::{Digest as _, Sha256};
 
 #[test]
 fn calibration_v2_assertion_binds_signer_scope_version_and_context() {
@@ -25,6 +26,12 @@ fn calibration_v2_assertion_binds_signer_scope_version_and_context() {
     .expect("save public JWK");
     let other_authority =
         Ed25519KeyPair::from_seed("synthetic-key", [6; 32]).expect("second fixture");
+    let pin = hex::encode(Sha256::digest(
+        authority.public_key().verifying_key().as_bytes(),
+    ));
+    let other_pin = hex::encode(Sha256::digest(
+        other_authority.public_key().verifying_key().as_bytes(),
+    ));
     let other_signer = JwtSigner::new(other_authority);
     let signer = JwtSigner::new(authority);
     let salt = b"synthetic calibration salt";
@@ -78,6 +85,27 @@ fn calibration_v2_assertion_binds_signer_scope_version_and_context() {
         result,
         json!({"version": 2, "context_commitment": commitment})
     );
+    command(note, false)
+        .arg("--issuer-key-sha256")
+        .arg(pin)
+        .assert()
+        .success()
+        .stdout(invoked.get_output().stdout.clone());
+    command(note, false)
+        .arg("--issuer-key-sha256")
+        .arg(other_pin)
+        .assert()
+        .failure()
+        .stdout(no_result)
+        .stderr(predicate::str::contains(
+            "does not match the configured SHA-256 pin",
+        ));
+    command(note, false)
+        .args(["--issuer-key-sha256", "not-a-digest"])
+        .assert()
+        .failure()
+        .stdout(no_result)
+        .stderr(predicate::str::contains("must be 64 hex characters"));
     fs::write(&salt_path, format!("{}\n", STANDARD.encode(salt))).expect("save salt");
     command(note, true)
         .assert()
