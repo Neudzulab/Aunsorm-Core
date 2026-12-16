@@ -39,3 +39,11 @@ record without delivering plaintext. The ordered stream uses an implicit
 sequence, while associated data binds that sequence, the directional session
 identifier, and the record length. This is not a deployed service, a stable
 packet format, or a persistent replay/recovery guarantee.
+
+The opt-in library interface accepts a caller-owned blocking stream, private
+trust roots, a leaf certificate and private key, a separate expected peer
+certificate, and an agreed 32-byte application context. The client also
+validates the configured server name. Callers must enforce connection and I/O
+deadlines. There is no automatic listener, system trust fallback, key export,
+or ratchet packet support in this interface; it returns authenticated TLS I/O.
+The fixture record codec above is compiled only in tests.

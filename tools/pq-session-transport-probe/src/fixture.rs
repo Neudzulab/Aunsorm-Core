@@ -1,7 +1,4 @@
-#![forbid(unsafe_code)]
-
 use std::{
-    error::Error,
     fs,
     io::{Cursor, Read, Write},
     net::{TcpListener, TcpStream},
@@ -13,24 +10,32 @@ use rustls::{
     Connection, RootCertStore,
 };
 
-type Result<T> = std::result::Result<T, Box<dyn Error>>;
-const ALPN: &[u8] = b"aunsorm-pq-rustls/3";
-mod bound;
-use bound::{fixture_client as client, fixture_server as server, BoundSession, PendingSession};
+use crate::{
+    bound::{
+        self, fixture_client as client, fixture_server as server, BoundSession, PendingSession,
+    },
+    Result, ALPN,
+};
 
 const CONTEXT_A: [u8; 32] = [1; 32];
 const CONTEXT_B: [u8; 32] = [2; 32];
-fn certificate(name: &str) -> Result<CertificateDer<'static>> {
-    Ok(CertificateDer::from(fs::read(format!("{name}.der"))?))
+fn fixture_path(name: &str, suffix: &str) -> Result<std::path::PathBuf> {
+    let dir =
+        std::env::var_os("AUNSORM_PQ_FIXTURE_DIR").ok_or("run the isolated fixture script")?;
+    Ok(std::path::PathBuf::from(dir).join(format!("{name}{suffix}")))
 }
 
-fn key(name: &str) -> Result<PrivateKeyDer<'static>> {
-    Ok(PrivateKeyDer::try_from(fs::read(format!(
-        "{name}.key.der"
-    ))?)?)
+pub(super) fn certificate(name: &str) -> Result<CertificateDer<'static>> {
+    Ok(CertificateDer::from(fs::read(fixture_path(name, ".der")?)?))
 }
 
-fn roots() -> Result<RootCertStore> {
+pub(super) fn key(name: &str) -> Result<PrivateKeyDer<'static>> {
+    Ok(PrivateKeyDer::try_from(fs::read(fixture_path(
+        name, ".key.der",
+    )?)?)?)
+}
+
+pub(super) fn roots() -> Result<RootCertStore> {
     let mut store = RootCertStore::empty();
     store.add(certificate("ca")?)?;
     Ok(store)
@@ -86,7 +91,11 @@ fn loopback_with_pins(
         socket.set_read_timeout(timeout)?;
         socket.set_write_timeout(timeout)?;
     }
-    let c = PendingSession::client((certificate("client")?, key("client")?), roots()?)?;
+    let c = PendingSession::client(
+        (certificate("client")?, key("client")?),
+        roots()?,
+        rustls::pki_types::ServerName::try_from("server.example")?,
+    )?;
     let s = PendingSession::server((certificate("server")?, key("server")?), roots()?)?;
     let client_peer = certificate(expected_server)?;
     let server_peer = certificate(expected_client)?;
@@ -156,7 +165,8 @@ fn protected_application_records() -> Result<()> {
     Ok(())
 }
 
-fn main() -> Result<()> {
+#[test]
+fn verified_pq_transport() -> Result<()> {
     // Test-only keys and an isolated CA produced in a temporary directory.
     assert_ne!(positive()?, positive()?);
     protected_application_records()?;
