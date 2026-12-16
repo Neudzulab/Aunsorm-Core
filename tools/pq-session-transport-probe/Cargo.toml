@@ -1,0 +1,13 @@
+[package]
+name = "aunsorm-pq-transport-check"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+
+[workspace]
+
+[dependencies]
+rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "std"] }
+zeroize = "1.8"
+aunsorm-core = { path = "../../crates/core" }
