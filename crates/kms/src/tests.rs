@@ -1318,3 +1318,78 @@ fn bound_local_restore_approval_message_keeps_v2_encoding() {
         ),
     );
 }
+
+#[test]
+fn checkpointed_local_restore_checks_independent_authority_and_generation() {
+    use crate::{
+        ApprovalBundle, ApprovalSignature, LocalRestoreCheckpoint, BOUND_LOCAL_RESTORE_OPERATION,
+    };
+    use sha2::{Digest as _, Sha256};
+
+    let signer = SigningKey::from_bytes(&[0x34; 32]);
+    let second = SigningKey::from_bytes(&[0x37; 32]);
+    let authority = SigningKey::from_bytes(&[0x38; 32]);
+    let encryption_key = [9; 32];
+    let old = make_bound_restore_backup(0x35, &signer, &second, &encryption_key);
+    let intended = make_bound_restore_backup(0x36, &signer, &second, &encryption_key);
+    let mut file = NamedTempFile::new().unwrap();
+    file.write_all(&old).unwrap();
+    file.flush().unwrap();
+    let target = [0x21; 16];
+    let config = || KmsConfig::local_only_with_key(file.path(), &encryption_key).unwrap();
+    let deadline = OffsetDateTime::now_utc().unix_timestamp() + 120;
+    let checkpoint = LocalRestoreCheckpoint {
+        target,
+        generation: 17,
+        backup_sha256: Sha256::digest(&intended).into(),
+        expires_at: deadline,
+    };
+    let signature = authority.sign(&checkpoint.signing_message());
+    let construct = |expected, key: &VerifyingKey, signature| {
+        KmsClient::from_config_for_checkpointed_local_restore(
+            config(),
+            target,
+            expected,
+            key,
+            &checkpoint,
+            signature,
+        )
+    };
+    assert!(construct(18, &authority.verifying_key(), &signature).is_err());
+    assert!(construct(17, &signer.verifying_key(), &signature).is_err());
+    let client = construct(17, &authority.verifying_key(), &signature).unwrap();
+    let reused = construct(
+        17,
+        &signer.verifying_key(),
+        &signer.sign(&checkpoint.signing_message()),
+    )
+    .unwrap();
+    let approve = |backup: &[u8], expires_at| {
+        let message = crate::bound_local_restore_message(&target, backup, expires_at);
+        ApprovalBundle::new(
+            BOUND_LOCAL_RESTORE_OPERATION,
+            [("fixture", &signer), ("fixture-two", &second)]
+                .into_iter()
+                .map(|(id, key)| ApprovalSignature::new(id, key.sign(&message).to_bytes().to_vec()))
+                .collect(),
+            None,
+        )
+    };
+    let descriptor = KeyDescriptor::new(BackendLocator::new(BackendKind::Local, "jwt-sign"));
+    let before = client.key_kid(&descriptor).unwrap();
+    assert!(matches!(
+        client.restore_local_backup_bound(&old, &encryption_key, deadline, &approve(&old, deadline)),
+        Err(crate::KmsError::Approval(message)) if message == "encrypted backup does not match the independent restore digest"
+    ));
+    let approval = approve(&intended, deadline);
+    assert!(matches!(
+        reused.restore_local_backup_bound(&intended, &encryption_key, deadline, &approval),
+        Err(crate::KmsError::Approval(message)) if message == "local restore checkpoint authority must be independent of approval keys"
+    ));
+    assert_eq!(client.key_kid(&descriptor).unwrap(), before);
+    assert_eq!(reused.key_kid(&descriptor).unwrap(), before);
+    client
+        .restore_local_backup_bound(&intended, &encryption_key, deadline, &approval)
+        .unwrap();
+    assert_ne!(client.key_kid(&descriptor).unwrap(), before);
+}

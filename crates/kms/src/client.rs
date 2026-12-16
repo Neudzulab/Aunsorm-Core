@@ -5,12 +5,14 @@ use std::sync::{Mutex, MutexGuard};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
+use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest as _, Sha256};
 use time::OffsetDateTime;
 
 use crate::approval::{ApprovalBundle, ApprovalPolicy, ApprovalPolicyConfig, ApprovalSignerConfig};
 #[cfg(feature = "kms-azure")]
 use crate::azure::AzureBackend;
+use crate::checkpoint::LocalRestoreCheckpoint;
 use crate::config::{BackendKind, BackendLocator, KeyDescriptor, KmsConfig};
 use crate::error::{KmsError, Result};
 #[cfg(feature = "kms-gcp")]
@@ -24,6 +26,14 @@ use crate::RotationEvent;
 struct LocalRestoreScope {
     target: [u8; 16],
     expected_backup_sha256: Option<[u8; 32]>,
+    checkpoint: Option<CheckpointBinding>,
+}
+
+#[derive(Clone, Copy)]
+struct CheckpointBinding {
+    authority_identity: [u8; 32],
+    verified_at: i64,
+    expires_at: i64,
 }
 
 /// KMS backend'leri üzerinde ortak operasyonları gerçekleştiren istemci.
@@ -128,6 +138,7 @@ impl KmsClient {
         client.restore_scope = Some(LocalRestoreScope {
             target,
             expected_backup_sha256: None,
+            checkpoint: None,
         });
         Ok(client)
     }
@@ -158,6 +169,45 @@ impl KmsClient {
         client.restore_scope = Some(LocalRestoreScope {
             target,
             expected_backup_sha256: Some(expected_backup_sha256),
+            checkpoint: None,
+        });
+        Ok(client)
+    }
+
+    /// Require an independently signed recovery checkpoint in addition to the
+    /// current store's bound approval policy. Obtain the expected generation,
+    /// recovery target and authority key from trusted state outside the
+    /// restore bundle. Do not derive them from the checkpoint being checked.
+    ///
+    /// This client does not maintain that external state or consume checkpoints.
+    /// An old trusted generation can still authorize an old backup; callers
+    /// must obtain the current generation independently for each recovery.
+    pub fn from_config_for_checkpointed_local_restore(
+        config: KmsConfig,
+        target: [u8; 16],
+        expected_generation: u64,
+        authority: &VerifyingKey,
+        checkpoint: &LocalRestoreCheckpoint,
+        signature: &Signature,
+    ) -> Result<Self> {
+        let verified_at = OffsetDateTime::now_utc().unix_timestamp();
+        checkpoint.verify(
+            target,
+            expected_generation,
+            authority,
+            signature,
+            verified_at,
+        )?;
+        let mut client =
+            Self::from_config_for_pinned_local_restore(config, target, checkpoint.backup_sha256)?;
+        client.restore_scope = Some(LocalRestoreScope {
+            target,
+            expected_backup_sha256: Some(checkpoint.backup_sha256),
+            checkpoint: Some(CheckpointBinding {
+                authority_identity: authority.to_montgomery().to_bytes(),
+                verified_at,
+                expires_at: checkpoint.expires_at,
+            }),
         });
         Ok(client)
     }
@@ -426,6 +476,26 @@ impl KmsClient {
         let policy = self.aggregate_local_policy(&backend)?.ok_or_else(|| {
             KmsError::Approval("approval policy required for bound local restore".into())
         })?;
+        let effective_deadline = if let Some(checkpoint) = scope.checkpoint {
+            if now < checkpoint.verified_at || now >= checkpoint.expires_at {
+                return Err(KmsError::Approval(
+                    "local restore checkpoint expired or clock moved backwards".into(),
+                ));
+            }
+            if policy
+                .signer_ids()
+                .filter_map(|id| policy.verifying_key(id))
+                .any(|key| key.to_montgomery().to_bytes() == checkpoint.authority_identity)
+            {
+                return Err(KmsError::Approval(
+                    "local restore checkpoint authority must be independent of approval keys"
+                        .into(),
+                ));
+            }
+            expires_at.min(checkpoint.expires_at)
+        } else {
+            expires_at
+        };
         let backup_sha256: [u8; 32] = Sha256::digest(encrypted).into();
         if scope
             .expected_backup_sha256
@@ -441,7 +511,7 @@ impl KmsClient {
         )?;
         let restored = LocalBackend::from_encrypted_bytes(encrypted, encryption_key)?;
         let finished_at = OffsetDateTime::now_utc().unix_timestamp();
-        if finished_at < now || finished_at >= expires_at {
+        if finished_at < now || finished_at >= effective_deadline {
             return Err(KmsError::Approval(
                 "bound local restore deadline rejected".into(),
             ));
