@@ -28,11 +28,11 @@ def pin_inputs(source: str) -> str:
     if not lines or lines[0] != INPUTS[0][0] + "\n" or active != [old for old, _ in INPUTS]:
         raise ValueError("preview image inputs changed; review the pins")
     replacements = dict(INPUTS)
-    return "".join(
-        replacements[line[:-1]] + "\n" if line.endswith("\n")
-        and line[:-1] in replacements else line
-        for line in lines
-    )
+    pinned = []
+    for line in lines:
+        body, separator, _ = line.partition("\n")
+        pinned.append(replacements.get(body, body) + separator)
+    return "".join(pinned)
 
 
 def main() -> None:
@@ -41,8 +41,6 @@ def main() -> None:
     path = parser.parse_args().dockerfile
     try:
         source = path.read_bytes().decode("utf-8")
-        if not source.endswith("\n"):
-            raise ValueError("preview Dockerfile lacks a final newline")
         pinned = pin_inputs(source)
     except (OSError, ValueError) as error:
         parser.exit(1, f"Preview inputs rejected: {error}\n")
