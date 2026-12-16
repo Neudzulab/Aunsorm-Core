@@ -54,3 +54,11 @@ commitment, not the note or salts. A different tenant, organization salt or
 normalized note stops the connection before application I/O. This does not
 verify an issuer assertion or provision tenant permissions; those remain
 the caller's responsibility. It does not derive or transmit a coordinate.
+
+For a static deployment allowlist, `ClientTenantPolicy` and
+`ServerTenantPolicy` bind exact approved peer leaves to a locally configured
+context before accepting a connection. Only that API returns
+`AuthorizedTransport`. The same CA and matching context alone are insufficient.
+These policies are not issuer assertions, dynamic revocation or role claims:
+rotate the approved leaf via trusted deployment configuration and enforce
+application permissions separately.
