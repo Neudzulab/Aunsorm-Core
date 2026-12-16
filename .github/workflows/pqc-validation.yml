@@ -62,6 +62,14 @@ jobs:
           read -r -a flags <<< "$FEATURE_FLAGS"
           cargo +1.100.1 clippy --locked -p aunsorm-pqc --all-targets "${flags[@]}" -- -D warnings
 
+      - name: Check standalone RustCrypto ML-DSA verification
+        if: matrix.profile == 'mldsa-65'
+        run: |
+          rustup toolchain install 1.89.0 --profile minimal
+          cargo +1.89.0 test --locked -p aunsorm-pqc --no-default-features --features sig-rustcrypto-mldsa-65
+          cargo +1.100.1 test --locked -p aunsorm-pqc --no-default-features --features sig-rustcrypto-mldsa-65
+          cargo +1.100.1 clippy --locked -p aunsorm-pqc --all-targets --no-default-features --features sig-rustcrypto-mldsa-65 -- -D warnings
+
   migration-baseline:
     name: Rust 1.89 migration baseline
     runs-on: ubuntu-24.04

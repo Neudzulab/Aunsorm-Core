@@ -8,6 +8,8 @@ pub mod error;
 #[cfg(feature = "kem-rustcrypto")]
 pub mod experimental_mlkem;
 pub mod kem;
+#[cfg(feature = "sig-rustcrypto-mldsa-65")]
+pub mod rustcrypto_mldsa;
 pub mod signature;
 pub mod strict;
 
