@@ -15,6 +15,20 @@ on:
       - 'docker/Dockerfile.e2ee'
       - 'docker/Dockerfile.id'
       - 'docker/Dockerfile.rng'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/service-image-preview.yml'
+      - '.dockerignore'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/*/Cargo.toml'
+      - 'docker/preview-service-image.sh'
+      - 'docker/verify-service-preview.py'
+      - 'docker/Dockerfile.auth'
+      - 'docker/Dockerfile.e2ee'
+      - 'docker/Dockerfile.id'
+      - 'docker/Dockerfile.rng'
   workflow_dispatch:
 
 permissions:
