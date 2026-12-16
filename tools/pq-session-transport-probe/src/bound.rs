@@ -1,4 +1,6 @@
 //! A test-only adapter from a fully authenticated transport to two ratchets.
+mod record;
+pub(super) use record::ProtectedSession;
 
 use std::{
     io::{self, Read, Write},

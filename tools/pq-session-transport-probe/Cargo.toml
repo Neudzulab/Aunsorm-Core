@@ -8,6 +8,7 @@ publish = false
 [workspace]
 
 [dependencies]
+aes-gcm = "=0.10.3"
 rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "std"] }
 zeroize = "1.8"
 aunsorm-core = { path = "../../crates/core" }

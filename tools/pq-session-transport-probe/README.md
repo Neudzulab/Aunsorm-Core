@@ -32,3 +32,10 @@ This is not an enabled Core session profile. The test does not change the
 production TLS provider, defaults, packet format, or detection of legacy
 sessions. It does not cover production key custody, configuration, persistent
 replay handling, or application-to-application deployment.
+
+A separate loopback session also sends bounded AES-256-GCM fixture records
+using directional Core ratchet steps, and rejects an unauthenticated fixture
+record without delivering plaintext. The ordered stream uses an implicit
+sequence, while associated data binds that sequence, the directional session
+identifier, and the record length. This is not a deployed service, a stable
+packet format, or a persistent replay/recovery guarantee.
