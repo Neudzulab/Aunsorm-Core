@@ -7,8 +7,8 @@ description = "Post-quantum cryptography bridge for Aunsorm secure tooling"
 rust-version.workspace = true
 readme = "README.md"
 authors = ["Aunsorm Authors <security@aunsorm.dev>"]
-repository = "https://github.com/Neudzulab/Aunsorm-Security-Platform"
-homepage = "https://github.com/Neudzulab/Aunsorm-Security-Platform"
+repository.workspace = true
+homepage.workspace = true
 keywords = ["post-quantum", "pqc", "ml-kem", "ml-dsa", "cryptography"]
 categories = ["cryptography", "no-std"]
 

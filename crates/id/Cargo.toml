@@ -7,8 +7,8 @@ license = "Apache-2.0"
 description = "Head-anchored unique identifier generator shared across Aunsorm projects."
 readme = "README.md"
 authors = ["Aunsorm Authors <security@aunsorm.dev>"]
-repository = "https://github.com/Neudzulab/Aunsorm-Security-Platform"
-homepage = "https://github.com/Neudzulab/Aunsorm-Security-Platform"
+repository.workspace = true
+homepage.workspace = true
 keywords = ["identity", "uuid", "identifier", "security", "zero-trust"]
 categories = ["cryptography", "data-structures"]
 

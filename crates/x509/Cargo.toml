@@ -7,8 +7,8 @@ description = "Ed25519 and RSA X.509 utilities with calibration bindings for Aun
 rust-version.workspace = true
 readme = "README.md"
 authors = ["Aunsorm Authors <security@aunsorm.dev>"]
-repository = "https://github.com/Neudzulab/Aunsorm-Security-Platform"
-homepage = "https://github.com/Neudzulab/Aunsorm-Security-Platform"
+repository.workspace = true
+homepage.workspace = true
 keywords = ["x509", "certificate", "tls", "ed25519", "cryptography"]
 categories = ["cryptography", "authentication"]
 
