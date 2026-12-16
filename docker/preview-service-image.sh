@@ -86,3 +86,7 @@ printf 'service=%s\ncommit=%s\ntree=%s\nplatform=linux/amd64\nimage=%s\nimage_id
   "$service" "$commit" "$tree" "$image" "$image_id" > source.txt
 sha256sum "$archive" source.txt > SHA256SUMS
 sha256sum -c SHA256SUMS
+read -r archive_sha _ < SHA256SUMS
+python3 "$root/docker/verify-service-preview.py" "$archive" \
+  --service "$service" --commit "$commit" --image-id "$image_id" \
+  --archive-sha256 "$archive_sha"

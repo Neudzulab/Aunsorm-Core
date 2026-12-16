@@ -46,6 +46,20 @@ sha256sum -c SHA256SUMS
 docker image load -i auth-image.tar.gz # use the service's actual archive name
 ```
 
+To check the image itself without loading it, use Python 3.11+:
+
+```bash
+python3 docker/verify-service-preview.py auth-image.tar.gz \
+  --service auth --commit "$EXPECTED_COMMIT" --image-id "$EXPECTED_IMAGE_ID" \
+  --archive-sha256 "$EXPECTED_ARCHIVE_SHA256"
+```
+
+Obtain expected values from the trusted CI run or a separately verified
+delivery manifest, not solely from an archive you are unsure about. The
+checker verifies the archive checksum when supplied, image configuration
+digest, tag, platform and revision. It does not authorize deployment or
+verify a registry signature.
+
 These short-lived workflow artifacts are not a release, a signed provenance
 attestation or a registry package. The workflow does not push to a registry,
 publish a release or modify a deployment. It tests startup, not production

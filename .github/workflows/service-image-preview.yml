@@ -7,6 +7,7 @@ on:
       - '.github/workflows/service-image-preview.yml'
       - '.dockerignore'
       - 'docker/preview-service-image.sh'
+      - 'docker/verify-service-preview.py'
       - 'docker/Dockerfile.auth'
       - 'docker/Dockerfile.e2ee'
       - 'docker/Dockerfile.id'
