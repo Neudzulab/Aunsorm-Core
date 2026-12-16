@@ -7,8 +7,8 @@ rust-version.workspace = true
 description = "Packet format, AEAD encryption and session ratchet integration for Aunsorm"
 readme = "README.md"
 authors = ["Aunsorm Authors <security@aunsorm.dev>"]
-repository = "https://github.com/Neudzulab/Aunsorm-Security-Platform"
-homepage = "https://github.com/Neudzulab/Aunsorm-Security-Platform"
+repository.workspace = true
+homepage.workspace = true
 keywords = ["encryption", "aead", "ratchet", "session", "cryptography"]
 categories = ["cryptography", "network-programming"]
 

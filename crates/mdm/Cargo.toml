@@ -7,8 +7,8 @@ license = "Apache-2.0"
 description = "Mobile Device Management foundation for the Aunsorm security toolkit."
 readme = "README.md"
 authors = ["Aunsorm Authors <security@aunsorm.dev>"]
-repository = "https://github.com/Neudzulab/Aunsorm-Security-Platform"
-homepage = "https://github.com/Neudzulab/Aunsorm-Security-Platform"
+repository.workspace = true
+homepage.workspace = true
 keywords = ["mdm", "device-management", "security", "enrollment", "policy"]
 categories = ["authentication", "network-programming"]
 
