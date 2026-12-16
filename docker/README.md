@@ -54,8 +54,10 @@ python3 docker/verify-service-preview.py auth-image.tar.gz \
   --archive-sha256 "$EXPECTED_ARCHIVE_SHA256"
 ```
 
-Obtain expected values from the trusted CI run or a separately verified
-delivery manifest, not solely from an archive you are unsure about. The
+Obtain expected values from the `Preview pins:` line in the matching trusted
+CI job or a separately verified delivery manifest, not solely from the
+downloaded archive. The printed archive SHA-256 is for the inner
+`*-image.tar.gz`, not the GitHub artifact ZIP. The
 checker verifies the archive checksum when supplied, image configuration
 digest, tag, platform and revision. It does not authorize deployment or
 verify a registry signature.

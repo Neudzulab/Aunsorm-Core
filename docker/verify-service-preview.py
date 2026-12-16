@@ -65,12 +65,19 @@ def main() -> None:
     parser.add_argument("--commit", required=True)
     parser.add_argument("--image-id", required=True)
     parser.add_argument("--archive-sha256")
+    parser.add_argument("--print-pins", action="store_true",
+                        help="print verified values to a trusted CI log")
     args = parser.parse_args()
+    if args.print_pins and args.archive_sha256 is None:
+        parser.error("--print-pins requires --archive-sha256")
     try:
         verify(args.archive, args.service, args.commit, args.image_id, args.archive_sha256)
     except (OSError, EOFError, tarfile.TarError, ValueError, KeyError, TypeError) as error:
         parser.exit(status=1, message=f"Preview archive rejected: {error}\n")
     print(f"Preview image configuration verified: {args.service}")
+    if args.print_pins:
+        print(f"Preview pins: service={args.service} commit={args.commit} "
+              f"image_id={args.image_id} archive_sha256={args.archive_sha256}")
 
 
 if __name__ == "__main__":
