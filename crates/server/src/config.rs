@@ -669,28 +669,7 @@ impl ServerConfig {
         let cors = CorsConfig::from_env()?;
 
         let kid = env::var("AUNSORM_JWT_KID").unwrap_or_else(|_| "aunsorm-server".to_string());
-        let seed_b64 = env::var("AUNSORM_JWT_SEED_B64");
-        let key_pair = match seed_b64 {
-            Ok(value) => {
-                let decoded = STANDARD.decode(value).map_err(|err| {
-                    ServerError::Configuration(format!("JWT seed base64 çözülemedi: {err}"))
-                })?;
-                if decoded.len() != 32 {
-                    return Err(ServerError::Configuration(
-                        "AUNSORM_JWT_SEED_B64 değeri 32 bayt olmalıdır".to_string(),
-                    ));
-                }
-                let mut seed = Zeroizing::new([0_u8; 32]);
-                seed.copy_from_slice(&decoded);
-                Ed25519KeyPair::from_seed(kid, *seed)?
-            }
-            Err(env::VarError::NotPresent) if strict => {
-                return Err(ServerError::Configuration(
-                    "Strict kipte AUNSORM_JWT_SEED_B64 zorunludur".to_string(),
-                ))
-            }
-            Err(_) => Ed25519KeyPair::generate("aunsorm-server")?,
-        };
+        let key_pair = jwt_key_pair(kid, env::var("AUNSORM_JWT_SEED_B64"), strict)?;
 
         let fabric = match (
             env::var("AUNSORM_FABRIC_CHANNEL").ok(),
@@ -952,6 +931,44 @@ impl ServerConfig {
     }
 }
 
+/// Builds the server's JWT signing key from `AUNSORM_JWT_SEED_B64`.
+///
+/// Without a seed (non-strict) an ephemeral key is generated; it still carries
+/// `kid`, so tokens and the JWKS name the same key id.
+fn jwt_key_pair(
+    kid: String,
+    seed_b64: Result<String, env::VarError>,
+    strict: bool,
+) -> Result<Ed25519KeyPair, ServerError> {
+    let key_pair = match seed_b64 {
+        Ok(value) => {
+            let decoded = STANDARD.decode(value).map_err(|err| {
+                ServerError::Configuration(format!("JWT seed base64 çözülemedi: {err}"))
+            })?;
+            if decoded.len() != 32 {
+                return Err(ServerError::Configuration(
+                    "AUNSORM_JWT_SEED_B64 değeri 32 bayt olmalıdır".to_string(),
+                ));
+            }
+            let mut seed = Zeroizing::new([0_u8; 32]);
+            seed.copy_from_slice(&decoded);
+            Ed25519KeyPair::from_seed(kid, *seed)?
+        }
+        Err(env::VarError::NotPresent) if strict => {
+            return Err(ServerError::Configuration(
+                "Strict kipte AUNSORM_JWT_SEED_B64 zorunludur".to_string(),
+            ))
+        }
+        Err(env::VarError::NotPresent) => Ed25519KeyPair::generate(kid)?,
+        Err(env::VarError::NotUnicode(_)) => {
+            return Err(ServerError::Configuration(
+                "AUNSORM_JWT_SEED_B64 ASCII olmayan karakterler içeriyor".to_string(),
+            ))
+        }
+    };
+    Ok(key_pair)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -977,6 +994,26 @@ mod tests {
 
     fn sample_calibration() -> String {
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string()
+    }
+
+    #[test]
+    fn ephemeral_jwt_key_keeps_configured_kid() {
+        let key = jwt_key_pair(
+            "kid-configured".to_string(),
+            Err(env::VarError::NotPresent),
+            false,
+        )
+        .expect("ephemeral key");
+        assert_eq!(key.kid(), "kid-configured");
+    }
+
+    #[test]
+    fn seeded_jwt_key_keeps_configured_kid_and_strict_requires_seed() {
+        let seed = STANDARD.encode([7_u8; 32]);
+        let key = jwt_key_pair("kid-seeded".to_string(), Ok(seed), true).expect("seeded key");
+        assert_eq!(key.kid(), "kid-seeded");
+        assert!(jwt_key_pair("k".to_string(), Err(env::VarError::NotPresent), true).is_err());
+        assert!(jwt_key_pair("k".to_string(), Ok(STANDARD.encode([1_u8; 16])), false).is_err());
     }
 
     #[test]
