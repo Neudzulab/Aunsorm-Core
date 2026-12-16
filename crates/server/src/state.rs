@@ -1188,12 +1188,16 @@ impl TokenLedger {
                         })?;
                         let mut stmt = conn_guard
                             .prepare("SELECT COUNT(*) FROM tokens WHERE expires_at > ?1")?;
-                        let result = stmt.query_row([now_val], |row| row.get(0))?;
+                        let result: i64 = stmt.query_row([now_val], |row| row.get(0))?;
                         drop(stmt);
                         drop(conn_guard);
                         result
                     };
-                    Ok(count)
+                    usize::try_from(count).map_err(|_| {
+                        ServerError::Configuration(
+                            "SQLite active token count out of range".to_string(),
+                        )
+                    })
                 })
                 .await
                 .map_err(|err| {
@@ -2684,6 +2688,40 @@ impl TransparencyTreeSnapshot {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn sqlite_active_token_count_survives_reopen_and_filters_expiry() {
+        use super::{LedgerBackend, TokenLedger};
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let directory = tempfile::tempdir().expect("temporary token ledger directory");
+        let backend = LedgerBackend::Sqlite(directory.path().join("tokens.sqlite"));
+        let now = UNIX_EPOCH + Duration::from_secs(100);
+        let ledger = TokenLedger::new(backend.clone()).expect("open token ledger");
+        assert_eq!(ledger.count_active(now).await.expect("empty ledger"), 0);
+        ledger
+            .insert("at-cutoff", now)
+            .await
+            .expect("insert expired token");
+        ledger
+            .insert("after-cutoff", now + Duration::from_secs(1))
+            .await
+            .expect("insert active token");
+        drop(ledger);
+
+        let ledger = TokenLedger::new(backend).expect("reopen token ledger");
+        assert_eq!(
+            ledger.count_active(now).await.expect("count active token"),
+            1
+        );
+        assert_eq!(
+            ledger
+                .count_active(now + Duration::from_secs(1))
+                .await
+                .expect("count at next cutoff"),
+            0
+        );
+    }
+
     use super::{default_oauth_clients, AuditProof, AuditProofValidationError, ServerState};
     use aunsorm_core::clock::ClockValidation;
 

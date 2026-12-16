@@ -167,6 +167,7 @@ jobs:
           cargo +1.100.1 clippy --locked -p aunsorm-jwt --all-features --all-targets -- -D warnings
           cargo +1.100.1 test --locked -p aunsorm-server --lib jwe
           cargo +1.100.1 test --locked -p aunsorm-server --lib media_token
+          cargo +1.100.1 test --locked -p aunsorm-server --lib sqlite_active_token_count_survives_reopen_and_filters_expiry
           cargo +1.100.1 test --locked -p aunsorm-server --lib security_encrypt_decrypt_roundtrip
 
   cli-snapshot-regressions:
