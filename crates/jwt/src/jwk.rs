@@ -9,6 +9,7 @@ use std::convert::TryFrom;
 use zeroize::Zeroize;
 
 use crate::error::{JwtError, Result};
+use crate::mldsa::{MlDsa65PublicKey, AKP_KTY, ML_DSA_65_ALG};
 
 /// Ed25519 anahtar çifti.
 pub struct Ed25519KeyPair {
@@ -142,6 +143,7 @@ impl Ed25519PublicKey {
             crv: "Ed25519".to_string(),
             alg: "EdDSA".to_string(),
             x: URL_SAFE_NO_PAD.encode(self.verifying.as_bytes()),
+            pub_key: String::new(),
         }
     }
 
@@ -154,6 +156,12 @@ impl Ed25519PublicKey {
     pub fn from_jwk(value: &Jwk) -> Result<Self> {
         if value.kty != "OKP" || value.crv != "Ed25519" || value.alg != "EdDSA" {
             return Err(JwtError::UnsupportedAlgorithm(value.crv.clone()));
+        }
+        if !value.pub_key.is_empty() {
+            return Err(JwtError::InvalidClaim(
+                "jwk",
+                "unexpected AKP member on OKP key",
+            ));
         }
         let mut buf = [0_u8; 32];
         let decoded = URL_SAFE_NO_PAD.decode(&value.x)?;
@@ -171,18 +179,24 @@ impl Ed25519PublicKey {
 }
 
 /// Tekil JWK.
+///
+/// Ed25519 keys use `kty: "OKP"`, `crv` and `x`. ML-DSA-65 keys use
+/// `kty: "AKP"` and `pub`; empty members are not serialized.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Jwk {
     #[serde(rename = "kid")]
     pub kid: String,
     #[serde(rename = "kty")]
     pub kty: String,
-    #[serde(rename = "crv")]
+    #[serde(rename = "crv", default, skip_serializing_if = "String::is_empty")]
     pub crv: String,
     #[serde(rename = "alg")]
     pub alg: String,
-    #[serde(rename = "x")]
+    #[serde(rename = "x", default, skip_serializing_if = "String::is_empty")]
     pub x: String,
+    /// `pub` member of an `AKP` (ML-DSA) key.
+    #[serde(rename = "pub", default, skip_serializing_if = "String::is_empty")]
+    pub pub_key: String,
 }
 
 impl From<Ed25519PublicKey> for Jwk {
@@ -198,17 +212,93 @@ pub struct Jwks {
 }
 
 impl Jwks {
-    /// Map yapısı döndürür.
+    /// Ed25519 anahtarlarının map yapısını döndürür.
+    ///
+    /// ML-DSA (`kty: "AKP"`) anahtarları atlanır; bunlar için
+    /// [`Jwks::to_verification_keys`] kullanılır.
     ///
     /// # Errors
     ///
-    /// JWKS içindeki anahtarlar geçerli Ed25519 parametreleri değilse hata döner.
+    /// JWKS içindeki OKP anahtarları geçerli Ed25519 parametreleri değilse hata döner.
     pub fn to_map(&self) -> Result<HashMap<String, Ed25519PublicKey>> {
         let mut map = HashMap::with_capacity(self.keys.len());
-        for jwk in &self.keys {
+        for jwk in self.keys.iter().filter(|jwk| jwk.kty != AKP_KTY) {
             let key = Ed25519PublicKey::from_jwk(jwk)?;
             map.insert(jwk.kid.clone(), key);
         }
         Ok(map)
+    }
+
+    /// All verification keys (Ed25519 and ML-DSA-65), in JWKS order.
+    ///
+    /// # Errors
+    ///
+    /// Any key that is not a valid Ed25519 or ML-DSA-65 JWK, or a `kid` that
+    /// appears more than once.
+    pub fn to_verification_keys(&self) -> Result<Vec<VerificationKey>> {
+        let mut seen = std::collections::HashSet::with_capacity(self.keys.len());
+        self.keys
+            .iter()
+            .map(|jwk| {
+                if !seen.insert(jwk.kid.as_str()) {
+                    return Err(JwtError::InvalidClaim("kid", "duplicate kid in JWKS"));
+                }
+                if jwk.kty == AKP_KTY {
+                    MlDsa65PublicKey::from_jwk(jwk).map(VerificationKey::MlDsa65)
+                } else {
+                    Ed25519PublicKey::from_jwk(jwk).map(VerificationKey::Ed25519)
+                }
+            })
+            .collect()
+    }
+}
+
+/// A JWS verification key of any supported algorithm.
+#[derive(Clone, Debug)]
+pub enum VerificationKey {
+    /// `alg: "EdDSA"`.
+    Ed25519(Ed25519PublicKey),
+    /// `alg: "ML-DSA-65"`.
+    MlDsa65(MlDsa65PublicKey),
+}
+
+impl VerificationKey {
+    /// Key id.
+    #[must_use]
+    pub fn kid(&self) -> &str {
+        match self {
+            Self::Ed25519(key) => key.kid(),
+            Self::MlDsa65(key) => key.kid(),
+        }
+    }
+
+    /// The only JWS `alg` this key accepts.
+    #[must_use]
+    pub const fn alg(&self) -> &'static str {
+        match self {
+            Self::Ed25519(_) => "EdDSA",
+            Self::MlDsa65(_) => ML_DSA_65_ALG,
+        }
+    }
+
+    /// JWK form.
+    #[must_use]
+    pub fn to_jwk(&self) -> Jwk {
+        match self {
+            Self::Ed25519(key) => key.to_jwk(),
+            Self::MlDsa65(key) => key.to_jwk(),
+        }
+    }
+}
+
+impl From<Ed25519PublicKey> for VerificationKey {
+    fn from(value: Ed25519PublicKey) -> Self {
+        Self::Ed25519(value)
+    }
+}
+
+impl From<MlDsa65PublicKey> for VerificationKey {
+    fn from(value: MlDsa65PublicKey) -> Self {
+        Self::MlDsa65(value)
     }
 }
