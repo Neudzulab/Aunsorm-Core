@@ -62,3 +62,11 @@ context before accepting a connection. Only that API returns
 These policies are not issuer assertions, dynamic revocation or role claims:
 rotate the approved leaf via trusted deployment configuration and enforce
 application permissions separately.
+
+The optional `calibrated::tcp` entry point provides a monotonic absolute
+deadline for short-lived connections instead of resetting one timeout per read.
+`connect` dials a numeric address, validates the configured TLS name and
+tenant policy, then returns authorized application I/O. On the other side,
+`authorize_accepted` consumes a socket accepted by the caller and enforces the
+same kind of deadline from authorization through application I/O. The deadline
+does not configure a listener or replace application-level authorization.
