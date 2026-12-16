@@ -36,12 +36,16 @@ if [ -n "${GITHUB_SHA:-}" ] && [ "$commit" != "$GITHUB_SHA" ]; then
 fi
 
 config=$(mktemp)
+context=
 cid=
 cleanup() {
   if [ -n "$cid" ]; then
     docker stop --time 10 "$cid" >/dev/null 2>&1 || true
   fi
   rm -f -- "$config"
+  if [ -n "$context" ]; then
+    rm -rf -- "$context"
+  fi
 }
 trap cleanup EXIT
 clock=$(git show HEAD:.env.example | grep '^AUNSORM_CLOCK_ATTESTATION=')
@@ -54,9 +58,18 @@ printf '%s\n' 'AUNSORM_STRICT=0' 'AUNSORM_ISSUER=https://preview.invalid' \
   "AUNSORM_INTERNAL_SECRET=$internal" "$clock" > "$config"
 
 image="aunsorm-$service-preview:$commit"
-git archive --format=tar "$commit" |
-  docker build --platform linux/amd64 --file "docker/Dockerfile.$service" \
-    --label "org.opencontainers.image.revision=$commit" --tag "$image" -
+if [ "${AUNSORM_PREVIEW_PINNED_MIRROR:-0}" = "1" ]; then
+  context=$(mktemp -d)
+  git archive --format=tar "$commit" | tar -xf - -C "$context"
+  python3 "$context/docker/pin-preview-build-inputs.py" "$context/docker/Dockerfile.$service"
+  echo 'Preview build inputs pinned to verified mirror digests'
+  docker build --platform linux/amd64 --file "$context/docker/Dockerfile.$service" \
+    --label "org.opencontainers.image.revision=$commit" --tag "$image" "$context"
+else
+  git archive --format=tar "$commit" |
+    docker build --platform linux/amd64 --file "docker/Dockerfile.$service" \
+      --label "org.opencontainers.image.revision=$commit" --tag "$image" -
+fi
 test "$(docker image inspect --format '{{.Os}}/{{.Architecture}} {{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")" = \
   "linux/amd64 $commit"
 cid=$(docker run --detach --rm --pull=never --network none --env-file "$config" "$image")
