@@ -83,6 +83,26 @@ class PreviewBundleTest(unittest.TestCase):
         self.assertEqual(result["images"]["auth"]["archive_sha256"],
                          hashlib.sha256((self.folder("auth") / archive).read_bytes()).hexdigest())
 
+    def test_ci_prints_pins_only_for_verified_archive(self):
+        folder = self.folder("auth")
+        archive = folder / "auth-image.tar.gz"
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        image_id = next(line.split("=", 1)[1] for line in
+                        (folder / "source.txt").read_text().splitlines()
+                        if line.startswith("image_id="))
+        base = [sys.executable, str(SCRIPT.with_name("verify-service-preview.py")),
+                str(archive), "--service", "auth", "--commit", COMMIT,
+                "--image-id", image_id, "--print-pins"]
+        success = subprocess.run([*base, "--archive-sha256", digest],
+                                 capture_output=True, text=True, check=True)
+        self.assertIn(f"Preview pins: service=auth commit={COMMIT} "
+                      f"image_id={image_id} archive_sha256={digest}", success.stdout)
+        for extra in ([], ["--archive-sha256", "0" * 64]):
+            with self.subTest(extra=extra):
+                refused = subprocess.run([*base, *extra], capture_output=True, text=True)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertEqual(refused.stdout, "")
+
     def signed_fixture(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
