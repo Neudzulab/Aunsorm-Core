@@ -131,9 +131,35 @@ fn positive() -> Result<[u8; 16]> {
     Ok(c.outbound.session_id())
 }
 
+fn protected_application_records() -> Result<()> {
+    let (c, s) = loopback(&CONTEXT_A, &CONTEXT_A)?;
+    let (mut client, mut server) = (
+        bound::ProtectedSession::from(c?),
+        bound::ProtectedSession::from(s?),
+    );
+    assert!(client.send(&vec![0; 16 * 1024 + 1]).is_err());
+    for request in [&b"fixture request A"[..], &b"fixture request B"[..]] {
+        client.send(request)?;
+        assert_eq!(server.receive()?.as_slice(), request);
+        server.send(b"fixture response")?;
+        assert_eq!(client.receive()?.as_slice(), b"fixture response");
+    }
+    // The receiver rejects an unauthenticated synthetic record without data.
+    let (c, s) = loopback(&CONTEXT_A, &CONTEXT_A)?;
+    let mut raw = c?;
+    let mut server = bound::ProtectedSession::from(s?);
+    raw.write_all(&[0, 16])?;
+    raw.write_all(&[0; 16])?;
+    raw.flush()?;
+    assert!(matches!(server.receive(), Err(e) if e.to_string() == "record authentication failed"));
+    assert!(matches!(server.receive(), Err(e) if e.to_string() == "record channel closed"));
+    Ok(())
+}
+
 fn main() -> Result<()> {
     // Test-only keys and an isolated CA produced in a temporary directory.
     assert_ne!(positive()?, positive()?);
+    protected_application_records()?;
     let (c, s) = loopback(&CONTEXT_A, &CONTEXT_B)?;
     assert!(c.is_err());
     assert!(matches!(s, Err(e) if e.to_string() == "authenticated application context mismatch"));
@@ -175,5 +201,6 @@ fn main() -> Result<()> {
     println!(
         "Rustls mutual ML-DSA-65, hybrid group and context confirmation and two directional Core ratchets over loopback: OK");
     println!("Bound TLS channel sent and received application bytes: OK");
+    println!("Bound Core ratchets authenticated bidirectional fixture records: OK");
     Ok(())
 }
