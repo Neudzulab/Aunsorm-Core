@@ -28,9 +28,26 @@ or failure is printed. This single-pair fixture does not implement tenant
 mapping, certificate rotation, agreement on application context, or a
 production exporter protocol.
 
-Locally verified with OpenSSL 3.5.10 on Linux x86-64. This is a reference
-experiment, not an Aunsorm dependency, server profile, packet format, or
-evidence of post-quantum identity signatures. It uses OpenSSL's own RNG
+The default fixture authenticates with Ed25519. To check mutual post-quantum
+authentication as well as hybrid key exchange, run:
+
+```sh
+bash tools/tls-hybrid-reference/run.sh --ml-dsa-65
+```
+
+This separate profile uses a disposable ML-DSA-65 private CA and ML-DSA-65
+client and server credentials. It restricts TLS handshake signatures in both
+directions to ML-DSA-65, checks the negotiated peer signature on each side
+before export, and uses a distinct ALPN value. An Ed25519 client or server
+credential issued by the same test CA cannot complete this handshake. The
+fixture also retains the independent peer-pin, missing credential, classical
+key exchange and ALPN checks. See the
+[IETF ML-DSA TLS specification](https://datatracker.ietf.org/doc/draft-ietf-tls-mldsa/)
+for the signature-scheme mapping and its current status.
+
+Both modes were locally verified with OpenSSL 3.5.10 on Linux x86-64. This is a reference
+experiment, not an Aunsorm dependency, server profile, or packet format. It is not evidence that post-quantum
+identity signatures or session bootstrap are live in Aunsorm. It uses OpenSSL's own RNG
 for synthetic fixtures only; Aunsorm's Native RNG and production defaults
 are untouched.
 

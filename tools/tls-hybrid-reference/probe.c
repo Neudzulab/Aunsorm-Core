@@ -5,7 +5,13 @@
 #include <stdio.h>
 #include <string.h>
 
+#ifdef REQUIRE_MLDSA
+#define PROFILE "aunsorm-pq-mtls/1"
+#define WRONG_PROFILE "aunsorm-pq-mtls/2"
+#else
 #define PROFILE "aunsorm-reference/1"
+#define WRONG_PROFILE "aunsorm-reference/2"
+#endif
 #define DIGEST_BYTES 32
 
 struct peer_policy {
@@ -33,6 +39,13 @@ static SSL_CTX *configure(int server, const char *certificate, const char *key,
     SSL_CTX_set_verify(ctx, server ? SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT
                                   : SSL_VERIFY_PEER, NULL);
     SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
+#ifdef REQUIRE_MLDSA
+    if (!SSL_CTX_set1_sigalgs_list(ctx, "mldsa65") ||
+        !SSL_CTX_set1_client_sigalgs_list(ctx, "mldsa65")) {
+        SSL_CTX_free(ctx);
+        return NULL;
+    }
+#endif
     if (!SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION) ||
         !SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION) ||
         !SSL_CTX_set1_groups_list(ctx, group) ||
@@ -103,6 +116,13 @@ static int hybrid_verified(SSL *ssl) {
         SSL_session_reused(ssl) || SSL_get_early_data_status(ssl) != SSL_EARLY_DATA_NOT_SENT ||
         SSL_get_verify_result(ssl) != X509_V_OK || SSL_get0_peer_certificate(ssl) == NULL)
         return 0;
+#ifdef REQUIRE_MLDSA
+    int peer_signature = NID_undef;
+    if (SSL_get_peer_signature_type_nid(ssl, &peer_signature) != 1 ||
+        peer_signature != NID_ML_DSA_65 ||
+        !EVP_PKEY_is_a(X509_get0_pubkey(SSL_get0_peer_certificate(ssl)), "ML-DSA-65"))
+        return 0;
+#endif
     const char *group = SSL_group_to_name(ssl, SSL_get_negotiated_group(ssl));
     return group != NULL && strcmp(group, "X25519MLKEM768") == 0;
 }
@@ -206,7 +226,11 @@ static int run(SSL_CTX *client_ctx, SSL_CTX *server_ctx, const struct peer_polic
 }
 
 int main(int argc, char **argv) {
+#ifdef REQUIRE_MLDSA
+    if (argc != 14)
+#else
     if (argc != 10)
+#endif
         return 2;
     static const char hybrid[] = "X25519MLKEM768";
     SSL_CTX *server = configure(1, argv[2], argv[3], argv[1], hybrid, NULL);
@@ -217,7 +241,11 @@ int main(int argc, char **argv) {
     SSL_CTX *classical = configure(0, argv[4], argv[5], argv[1], "X25519", PROFILE);
     SSL_CTX *no_profile = configure(0, argv[4], argv[5], argv[1], hybrid, NULL);
     SSL_CTX *wrong_profile = configure(0, argv[4], argv[5], argv[1], hybrid,
-                                       "aunsorm-reference/2");
+                                       WRONG_PROFILE);
+#ifdef REQUIRE_MLDSA
+    SSL_CTX *ed_client = configure(0, argv[10], argv[11], argv[1], hybrid, PROFILE);
+    SSL_CTX *ed_server = configure(1, argv[12], argv[13], argv[1], hybrid, NULL);
+#endif
     struct peer_policy policy = {0};
     unsigned char first[DIGEST_BYTES] = {0};
     unsigned char second[DIGEST_BYTES] = {0};
@@ -236,6 +264,13 @@ int main(int argc, char **argv) {
              run(wrong_profile, server, &policy, HANDSHAKE_REFUSED, unused) &&
              run(no_certificate, server, &policy, HANDSHAKE_REFUSED, unused) &&
              run(classical, server, &policy, HANDSHAKE_REFUSED, unused);
+#ifdef REQUIRE_MLDSA
+    ok = ok && ed_client != NULL && ed_server != NULL &&
+         run(ed_client, server, &policy, HANDSHAKE_REFUSED, unused) &&
+         run(client, ed_server, &policy, HANDSHAKE_REFUSED, unused);
+    SSL_CTX_free(ed_client);
+    SSL_CTX_free(ed_server);
+#endif
     OPENSSL_cleanse(first, sizeof(first));
     OPENSSL_cleanse(second, sizeof(second));
     OPENSSL_cleanse(unused, sizeof(unused));
@@ -252,6 +287,9 @@ int main(int argc, char **argv) {
         return 1;
     }
     puts("TLS 1.3 X25519MLKEM768 mTLS: authorized peers and negotiated profile bound to a fresh contextual exporter.");
+#ifdef REQUIRE_MLDSA
+    puts("Both peer signatures: ML-DSA-65; classical-only credentials refused.");
+#endif
     puts("Policy controls: missing or incompatible profile and unauthorized authenticated peers cannot export.");
     return 0;
 }
