@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Isolated loopback-free proof; disposable key material only.
+# Isolated loopback tests; disposable key material only.
 set -euo pipefail
 umask 077
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -21,4 +21,4 @@ for name in server client other-client other-server ed-client ed-server; do
   openssl x509 -req -in "$name.csr" -CA ca.crt -CAkey ca.pem -CAcreateserial -days 2 -extfile "$name.ext" -outform DER -out "$name.der"
   openssl pkcs8 -topk8 -nocrypt -in "$name.pem" -outform DER -out "$name.key.der"
 done
-cargo run --locked --manifest-path "$here/Cargo.toml"
+AUNSORM_PQ_FIXTURE_DIR="$fixture" cargo test --locked --manifest-path "$here/Cargo.toml" -- --nocapture

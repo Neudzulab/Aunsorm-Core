@@ -1,5 +1,7 @@
 //! A test-only adapter from a fully authenticated transport to two ratchets.
+#[cfg(test)]
 mod record;
+#[cfg(test)]
 pub(super) use record::ProtectedSession;
 
 use std::{
@@ -7,6 +9,7 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(test)]
 use aunsorm_core::SessionRatchet;
 use rustls::{
     client::Resumption,
@@ -16,9 +19,12 @@ use rustls::{
     ClientConfig, ClientConnection, Connection, HandshakeKind, NamedGroup, ProtocolVersion,
     RootCertStore, ServerConfig, ServerConnection, SignatureScheme, SupportedProtocolVersion,
 };
+#[cfg(test)]
 use zeroize::Zeroizing;
 
-use crate::{certificate, key, roots, Result, ALPN};
+#[cfg(test)]
+use crate::fixture::{certificate, key, roots};
+use crate::{Result, ALPN};
 
 type Credential = (CertificateDer<'static>, PrivateKeyDer<'static>);
 
@@ -47,8 +53,18 @@ fn provider(strict_group: bool) -> Result<Arc<CryptoProvider>> {
 pub(super) struct PendingSession(Connection);
 
 impl PendingSession {
-    pub(super) fn client(credential: Credential, roots: RootCertStore) -> Result<Self> {
-        Ok(Self(configure_client(Some(credential), roots, true, ALPN)?))
+    pub(super) fn client(
+        credential: Credential,
+        roots: RootCertStore,
+        expected_name: ServerName<'static>,
+    ) -> Result<Self> {
+        Ok(Self(configure_client(
+            Some(credential),
+            roots,
+            true,
+            ALPN,
+            expected_name,
+        )?))
     }
 
     pub(super) fn server(credential: Credential, roots: RootCertStore) -> Result<Self> {
@@ -68,13 +84,21 @@ impl PendingSession {
 }
 
 // Raw constructors for failure cases never produce a PendingSession.
+#[cfg(test)]
 pub(super) fn fixture_client(name: Option<&str>, group: bool, alpn: &[u8]) -> Result<Connection> {
     let credential = name
         .map(|name| -> Result<_> { Ok((certificate(name)?, key(name)?)) })
         .transpose()?;
-    configure_client(credential, roots()?, group, alpn)
+    configure_client(
+        credential,
+        roots()?,
+        group,
+        alpn,
+        ServerName::try_from("server.example")?,
+    )
 }
 
+#[cfg(test)]
 pub(super) fn fixture_server(name: &str) -> Result<Connection> {
     configure_server((certificate(name)?, key(name)?), roots()?)
 }
@@ -82,7 +106,9 @@ pub(super) fn fixture_server(name: &str) -> Result<Connection> {
 pub(super) struct BoundSession<I> {
     conn: Connection,
     io: I,
+    #[cfg(test)]
     pub(super) outbound: SessionRatchet,
+    #[cfg(test)]
     pub(super) inbound: SessionRatchet,
 }
 
@@ -115,8 +141,11 @@ impl<I: Read + Write> BoundSession<I> {
             Connection::Client(c) => confirm(&mut rustls::Stream::new(c, &mut io), context, true)?,
             Connection::Server(s) => confirm(&mut rustls::Stream::new(s, &mut io), context, false)?,
         }
+        #[cfg(test)]
         let client_to_server = Direction::ClientToServer.ratchet(&conn, context)?;
+        #[cfg(test)]
         let server_to_client = Direction::ServerToClient.ratchet(&conn, context)?;
+        #[cfg(test)]
         let (outbound, inbound) = match conn {
             Connection::Client(_) => (client_to_server, server_to_client),
             Connection::Server(_) => (server_to_client, client_to_server),
@@ -124,7 +153,9 @@ impl<I: Read + Write> BoundSession<I> {
         Ok(Self {
             conn,
             io,
+            #[cfg(test)]
             outbound,
+            #[cfg(test)]
             inbound,
         })
     }
@@ -172,11 +203,13 @@ fn confirm(channel: &mut (impl Read + Write), context: &[u8; 32], send_first: bo
     Ok(())
 }
 
+#[cfg(test)]
 enum Direction {
     ClientToServer,
     ServerToClient,
 }
 
+#[cfg(test)]
 impl Direction {
     fn ratchet(&self, conn: &Connection, context: &[u8; 32]) -> Result<SessionRatchet> {
         let (root_label, id_label): (&[u8], &[u8]) = match self {
@@ -200,6 +233,7 @@ fn configure_client(
     roots: RootCertStore,
     group: bool,
     alpn: &[u8],
+    expected_name: ServerName<'static>,
 ) -> Result<Connection> {
     let builder = ClientConfig::builder_with_provider(provider(group)?)
         .with_protocol_versions(VERSIONS)?
@@ -213,7 +247,7 @@ fn configure_client(
     config.resumption = Resumption::disabled();
     Ok(Connection::Client(ClientConnection::new(
         Arc::new(config),
-        ServerName::try_from("server.example")?,
+        expected_name,
     )?))
 }
 
