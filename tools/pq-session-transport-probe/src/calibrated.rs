@@ -9,6 +9,8 @@ use rustls::{
 };
 use std::io::{Read, Write};
 
+pub mod tcp;
+
 pub use aunsorm_core::calibration_v2::CalibrationContextV2;
 
 /// Require the server to confirm the same V2 context before returning TLS I/O.

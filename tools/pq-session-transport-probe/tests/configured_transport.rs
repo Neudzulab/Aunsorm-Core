@@ -266,3 +266,97 @@ fn per_tenant_certificate_policy_admits_only_approved_peers() -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(feature = "calibration-v2")]
+#[test]
+fn calibrated_tcp_entry_point_exchanges_data_and_bounds_idle_handshake() -> Result<()> {
+    use aunsorm_pq_transport_check::{
+        calibrated::{tcp, CalibrationContextV2, ClientTenantPolicy, ServerTenantPolicy},
+        Identity,
+    };
+    use std::{
+        io::{self, ErrorKind},
+        net::Ipv4Addr,
+        time::Instant,
+    };
+
+    let context = || CalibrationContextV2::new(b"tenant-a", b"fixture-org", "local");
+    let client = ClientTenantPolicy::new(
+        context()?,
+        "server.example".try_into()?,
+        certificate("server")?,
+    );
+    let server = ServerTenantPolicy::new(context()?, certificate("client")?);
+    let identity = |name| -> Result<Identity> {
+        Ok(Identity {
+            certificate: certificate(name)?,
+            private_key: key(name)?,
+        })
+    };
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let endpoint = listener.local_addr()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let client_id = identity("client")?;
+    let server_id = identity("server")?;
+    listener.set_nonblocking(true)?;
+    let dial = std::thread::scope(|scope| -> Result<()> {
+        let worker = scope.spawn(move || {
+            (|| -> Result<()> {
+                let socket = loop {
+                    match listener.accept() {
+                        Ok((socket, _)) => break socket,
+                        Err(error)
+                            if error.kind() == ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                };
+                let mut tls =
+                    tcp::authorize_accepted(socket, deadline, &server, server_id, roots()?)?;
+                let mut request = [0; 4];
+                tls.read_exact(&mut request)?;
+                assert_eq!(&request, b"ping");
+                tls.write_all(b"pong")?;
+                tls.flush()?;
+                Ok(())
+            })()
+            .map_err(|error| error.to_string())
+        });
+        let mut tls = tcp::connect(endpoint, deadline, &client, client_id, roots()?)?;
+        tls.write_all(b"ping")?;
+        tls.flush()?;
+        let mut response = [0; 4];
+        tls.read_exact(&mut response)?;
+        assert_eq!(&response, b"pong");
+        worker.join().map_err(|_| "V2 TCP server thread failed")??;
+        Ok(())
+    });
+    dial?;
+
+    // A valid local endpoint with no TLS response must not hand out application I/O.
+    let idle_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let endpoint = idle_listener.local_addr()?;
+    let start = Instant::now();
+    let error = tcp::connect(
+        endpoint,
+        start + Duration::from_millis(150),
+        &client,
+        identity("client")?,
+        roots()?,
+    )
+    .err()
+    .ok_or("idle peer unexpectedly authorized")?;
+    assert!(
+        matches!(
+            error.downcast_ref::<io::Error>().map(io::Error::kind),
+            Some(ErrorKind::TimedOut | ErrorKind::WouldBlock)
+        ),
+        "{error}"
+    );
+    println!("Bounded V2 TCP entry point exchanged authorized data and refused an idle peer: OK");
+    Ok(())
+}
