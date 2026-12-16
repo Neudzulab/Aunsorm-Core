@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# This script only creates a CI preview artifact; it never pushes an image.
+set -euo pipefail
+umask 077
+
+if [ "$#" -ne 2 ]; then
+  echo 'Usage: bash docker/preview-service-image.sh SERVICE NEW_OUTPUT_DIRECTORY' >&2
+  exit 2
+fi
+service=$1
+case "$service" in
+  auth) port=50011 ;;
+  e2ee) port=50021 ;;
+  id) port=50016 ;;
+  rng) port=50019 ;;
+  *) echo 'Unsupported preview service' >&2; exit 2 ;;
+esac
+output=$2
+case "$output" in
+  /*) ;;
+  *) echo 'Use an absolute output directory outside the repository' >&2; exit 2 ;;
+esac
+
+cd "$(git rev-parse --show-toplevel)"
+root=$PWD
+canonical_output=$(realpath -m -- "$output")
+case "$canonical_output" in
+  "$root"|"$root"/*) echo 'Output must be outside the repository' >&2; exit 2 ;;
+esac
+mkdir -- "$canonical_output"
+commit=$(git rev-parse HEAD)
+tree=$(git rev-parse 'HEAD^{tree}')
+if [ -n "${GITHUB_SHA:-}" ] && [ "$commit" != "$GITHUB_SHA" ]; then
+  echo 'Checked-out commit does not match the workflow event' >&2
+  exit 1
+fi
+
+config=$(mktemp)
+cid=
+cleanup() {
+  if [ -n "$cid" ]; then
+    docker stop --time 10 "$cid" >/dev/null 2>&1 || true
+  fi
+  rm -f -- "$config"
+}
+trap cleanup EXIT
+clock=$(git show HEAD:.env.example | grep '^AUNSORM_CLOCK_ATTESTATION=')
+seed=$(openssl rand -base64 32)
+fingerprint=$(openssl rand -hex 32)
+internal=$(openssl rand -hex 32)
+printf '%s\n' 'AUNSORM_STRICT=0' 'AUNSORM_ISSUER=https://preview.invalid' \
+  'AUNSORM_AUDIENCE=aunsorm-preview' 'AUNSORM_JWT_KID=preview-only' \
+  "AUNSORM_JWT_SEED_B64=$seed" "AUNSORM_CALIBRATION_FINGERPRINT=$fingerprint" \
+  "AUNSORM_INTERNAL_SECRET=$internal" "$clock" > "$config"
+
+image="aunsorm-$service-preview:$commit"
+git archive --format=tar "$commit" |
+  docker build --platform linux/amd64 --file "docker/Dockerfile.$service" \
+    --label "org.opencontainers.image.revision=$commit" --tag "$image" -
+test "$(docker image inspect --format '{{.Os}}/{{.Architecture}} {{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")" = \
+  "linux/amd64 $commit"
+cid=$(docker run --detach --rm --pull=never --network none --env-file "$config" "$image")
+ready=false
+for _ in {1..40}; do
+  if docker exec "$cid" curl --fail --silent --max-time 2 \
+      "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
+    ready=true
+    break
+  fi
+  sleep 2
+done
+if [ "$ready" != true ]; then
+  echo "Preview $service did not pass its internal health check" >&2
+  exit 1
+fi
+docker stop --time 10 "$cid" >/dev/null
+cid=
+echo "Preview health passed: $service"
+
+archive="$service-image.tar.gz"
+image_id=$(docker image inspect --format '{{.Id}}' "$image")
+cd "$canonical_output"
+docker image save "$image" | gzip -1 > "$archive"
+gzip -t "$archive"
+printf 'service=%s\ncommit=%s\ntree=%s\nplatform=linux/amd64\nimage=%s\nimage_id=%s\n' \
+  "$service" "$commit" "$tree" "$image" "$image_id" > source.txt
+sha256sum "$archive" source.txt > SHA256SUMS
+sha256sum -c SHA256SUMS

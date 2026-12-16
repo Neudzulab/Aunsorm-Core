@@ -28,3 +28,25 @@ HOST=<HOST> docker compose -f docker/compose.crypto-stack.yaml up --build
 ```
 
 Tam platform kurulumu için kökteki `compose.yaml` dosyasını kullanmaya devam edin.
+
+## Prebuilt preview images
+
+The **Service image preview** GitHub Actions workflow builds the Auth, E2EE,
+ID and RNG images for Linux amd64. Each image starts in a network-disabled
+test container with synthetic configuration before it is exported. A preview
+contains a Docker image archive, `source.txt` (source commit, Git tree, image
+ID and platform), and `SHA256SUMS`. The image ID is local Docker metadata, not
+a registry digest. PR artifacts are built from GitHub's test merge; use a
+manual workflow run on the desired main-branch commit for a main-based preview.
+
+Verify an extracted archive before loading it into an isolated test host:
+
+```bash
+sha256sum -c SHA256SUMS
+docker image load -i auth-image.tar.gz # use the service's actual archive name
+```
+
+These short-lived workflow artifacts are not a release, a signed provenance
+attestation or a registry package. The workflow does not push to a registry,
+publish a release or modify a deployment. It tests startup, not production
+attestation, persisted-state migration, or post-quantum session negotiation.

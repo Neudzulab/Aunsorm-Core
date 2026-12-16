@@ -1,0 +1,42 @@
+name: Service image preview
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/service-image-preview.yml'
+      - '.dockerignore'
+      - 'docker/preview-service-image.sh'
+      - 'docker/Dockerfile.auth'
+      - 'docker/Dockerfile.e2ee'
+      - 'docker/Dockerfile.id'
+      - 'docker/Dockerfile.rng'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    name: Preview image (${{ matrix.service }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [auth, e2ee, id, rng]
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Build, start on a disabled network, and export
+        env:
+          SERVICE: ${{ matrix.service }}
+        run: bash docker/preview-service-image.sh "$SERVICE" "$RUNNER_TEMP/service-preview"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: aunsorm-preview-${{ matrix.service }}-${{ github.sha }}-linux-amd64
+          path: ${{ runner.temp }}/service-preview/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
