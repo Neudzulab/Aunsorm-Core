@@ -19,7 +19,11 @@ differ. No secret or key bytes are printed.
 
 The resulting material is used by the existing Aunsorm Core ratchet in both
 directions, with distinct roots and session identifiers. The adapter consumes
-the authorized TLS connection rather than allowing reuse of a root. The test
+the authorized TLS connection rather than allowing reuse of a root. The
+strict constructors create the TLS connection internally; the raw test peers
+cannot be used to create an authorized channel. After confirmation the owned
+channel also exchanges application bytes in both directions over TLS. This
+checks transport I/O, not a new ratchet-encrypted packet format. The test
 checks matching derived steps for each direction, rejection of mismatched
 application contexts, fresh handshakes and rejection of missing or unpinned
 credentials, classical credentials or key exchange, and incompatible ALPN.
