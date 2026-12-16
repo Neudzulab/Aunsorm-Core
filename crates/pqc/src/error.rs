@@ -33,6 +33,7 @@ impl PqcError {
 
     #[cfg(any(
         feature = "sig-mldsa-65",
+        feature = "sig-rustcrypto-mldsa-65",
         feature = "sig-falcon-512",
         feature = "sig-sphincs-shake-128f"
     ))]
