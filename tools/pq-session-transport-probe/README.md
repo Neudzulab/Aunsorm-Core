@@ -70,3 +70,9 @@ tenant policy, then returns authorized application I/O. On the other side,
 `authorize_accepted` consumes a socket accepted by the caller and enforces the
 same kind of deadline from authorization through application I/O. The deadline
 does not configure a listener or replace application-level authorization.
+
+The harness also runs the loopback exchange in two separate processes through
+`calibrated::tcp`. With matching fixture tenant configuration, the server
+handles a fixed request and the client receives a response. With the same
+certificates but mismatched tenant configuration, both processes exit without
+application I/O. The fixture binary does not support non-loopback addresses.

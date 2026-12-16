@@ -18,3 +18,9 @@ rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_r
 aes-gcm = "=0.10.3"
 zeroize = "1.8"
 aunsorm-core = { path = "../../crates/core" }
+
+[[bin]]
+name = "v2-process-fixture"
+path = "src/bin/v2-process-fixture.rs"
+required-features = ["calibration-v2"]
+test = false
