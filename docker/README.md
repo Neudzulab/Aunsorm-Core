@@ -70,3 +70,9 @@ attestation, persisted-state migration, or post-quantum session negotiation.
 Building on the production VPS: one image at a time, `CARGO_BUILD_JOBS=2` (the Dockerfile default); prefer building elsewhere and pulling.
 Parallel Rust release builds next to running containers exhausted RAM and hung the host (2026-12-16). Use
 `COMPOSE_PARALLEL_LIMIT=1 docker compose build <service>` per service; raise `--build-arg CARGO_BUILD_JOBS=N` only on a dedicated build machine.
+
+CI service previews use a temporary copy from the exact Git commit and pin
+the Dockerfile frontend, builder and runtime to previously verified manifest
+digests on the public Docker Hub cache. The normal Dockerfiles and local build
+defaults are unchanged. An input change fails closed until the pins are
+reviewed. Container startup, health and archive verification still run.
