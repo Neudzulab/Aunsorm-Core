@@ -1,0 +1,52 @@
+name: PQ session transport reference
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/pq-session-transport.yml'
+      - 'tools/pq-session-transport-probe/**'
+      - 'crates/core/**'
+      - 'Cargo.toml'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/pq-session-transport.yml'
+      - 'tools/pq-session-transport-probe/**'
+      - 'crates/core/**'
+      - 'Cargo.toml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pq-session-transport-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  transport:
+    name: Authenticated loopback (Rust ${{ matrix.rust }})
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        rust: ['1.89.0', '1.100.1']
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Check runner and install the pinned toolchain
+        env:
+          RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
+        run: |
+          openssl version
+          cmake --version
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          rustc --version
+      - name: Verify authenticated, context-confirmed Core ratchets
+        env:
+          RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: bash tools/pq-session-transport-probe/run.sh

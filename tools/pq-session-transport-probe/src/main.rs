@@ -19,7 +19,7 @@ use rustls::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-const ALPN: &[u8] = b"aunsorm-pq-rustls/2";
+const ALPN: &[u8] = b"aunsorm-pq-rustls/3";
 mod bound;
 use bound::BoundSession;
 
@@ -121,19 +121,10 @@ fn handshake(client: &mut Connection, server: &mut Connection) -> Result<()> {
     Err("TLS did not complete".into())
 }
 
-fn pair(
+fn loopback(
     client_context: &[u8; 32],
     server_context: &[u8; 32],
-) -> Result<(BoundSession, BoundSession)> {
-    let (mut c, mut s) = (client(Some("client"), true, ALPN)?, server("server")?);
-    handshake(&mut c, &mut s)?;
-    Ok((
-        BoundSession::bind(c, &certificate("server")?, client_context)?,
-        BoundSession::bind(s, &certificate("client")?, server_context)?,
-    ))
-}
-
-fn loopback_pair() -> Result<(BoundSession, BoundSession)> {
+) -> Result<(Result<BoundSession>, Result<BoundSession>)> {
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
     let mut client_socket =
         TcpStream::connect_timeout(&listener.local_addr()?, Duration::from_secs(3))?;
@@ -153,14 +144,22 @@ fn loopback_pair() -> Result<(BoundSession, BoundSession)> {
     server_result
         .1
         .map_err(|_| "loopback server thread failed")??;
-    Ok((
-        BoundSession::bind(c, &certificate("server")?, &CONTEXT_A)?,
-        BoundSession::bind(s, &certificate("client")?, &CONTEXT_A)?,
-    ))
+    let client_peer = certificate("server")?;
+    let server_peer = certificate("client")?;
+    std::thread::scope(|scope| {
+        let peer = scope.spawn(move || {
+            BoundSession::confirm_and_bind(s, server_socket, &server_peer, server_context)
+                .map_err(|e| e.to_string())
+        });
+        let client = BoundSession::confirm_and_bind(c, client_socket, &client_peer, client_context);
+        let server = peer.join().map_err(|_| "loopback server thread failed")?;
+        Ok((client, server.map_err(Into::into)))
+    })
 }
 
 fn positive() -> Result<[u8; 16]> {
-    let (mut c, mut s) = loopback_pair()?;
+    let (c, s) = loopback(&CONTEXT_A, &CONTEXT_A)?;
+    let (mut c, mut s) = (c?, s?);
     assert_eq!(c.outbound.session_id(), s.inbound.session_id());
     assert_eq!(s.outbound.session_id(), c.inbound.session_id());
     assert_ne!(c.outbound.session_id(), c.inbound.session_id());
@@ -179,17 +178,17 @@ fn positive() -> Result<[u8; 16]> {
 fn main() -> Result<()> {
     // Test-only keys and an isolated CA produced in a temporary directory.
     assert_ne!(positive()?, positive()?);
-    let (mut c, mut s) = pair(&CONTEXT_A, &CONTEXT_B)?;
-    assert_ne!(c.outbound.session_id(), s.inbound.session_id());
-    assert!(c.outbound.next_step()?.message_secret() != s.inbound.next_step()?.message_secret());
+    let (c, s) = loopback(&CONTEXT_A, &CONTEXT_B)?;
+    assert!(c.is_err());
+    assert!(matches!(s, Err(e) if e.to_string() == "authenticated application context mismatch"));
     let mut unpinned = client(Some("other-client"), true, ALPN)?;
     let mut srv = server("server")?;
     handshake(&mut unpinned, &mut srv)?;
-    assert!(BoundSession::bind(srv, &certificate("client")?, &CONTEXT_A).is_err());
+    assert!(BoundSession::verify_peer(&srv, &certificate("client")?).is_err());
     let mut cli = client(Some("client"), true, ALPN)?;
     let mut wrong_server = server("other-server")?;
     handshake(&mut cli, &mut wrong_server)?;
-    assert!(BoundSession::bind(cli, &certificate("server")?, &CONTEXT_A).is_err());
+    assert!(BoundSession::verify_peer(&cli, &certificate("server")?).is_err());
     assert!(handshake(&mut client(None, true, ALPN)?, &mut server("server")?).is_err());
     assert!(handshake(
         &mut client(Some("client"), false, ALPN)?,
@@ -212,7 +211,7 @@ fn main() -> Result<()> {
     )
     .is_err());
     println!(
-        "Rustls mutual ML-DSA-65, hybrid group and contextual exporter and two directional Core ratchets over loopback: OK"
+        "Rustls mutual ML-DSA-65, hybrid group and context confirmation and two directional Core ratchets over loopback: OK"
     );
     Ok(())
 }
