@@ -184,3 +184,85 @@ fn independent_calibration_inputs_gate_application_io() -> Result<()> {
     println!("Independent Core V2 contexts admitted matching PQ TLS I/O and denied mismatches: OK");
     Ok(())
 }
+
+#[cfg(feature = "calibration-v2")]
+#[test]
+fn per_tenant_certificate_policy_admits_only_approved_peers() -> Result<()> {
+    use aunsorm_pq_transport_check::{
+        calibrated::{CalibrationContextV2, ClientTenantPolicy, ServerTenantPolicy},
+        Identity,
+    };
+    for (client_leaf, server_leaf) in [
+        ("client", "server"),
+        ("other-client", "server"),
+        ("client", "other-server"),
+    ] {
+        let success = client_leaf == "client" && server_leaf == "server";
+        let context = || CalibrationContextV2::new(b"tenant-a", b"fixture-org", "Café calibration");
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let client = TcpStream::connect_timeout(&listener.local_addr()?, Duration::from_secs(3))?;
+        let (server, _) = listener.accept()?;
+        for socket in [&client, &server] {
+            let timeout = Some(Duration::from_secs(3));
+            socket.set_read_timeout(timeout)?;
+            socket.set_write_timeout(timeout)?;
+        }
+        let server_policy = ServerTenantPolicy::new(context()?, certificate("client")?);
+        let client_policy = ClientTenantPolicy::new(
+            context()?,
+            rustls::pki_types::ServerName::try_from("server.example")?,
+            certificate("server")?,
+        );
+        let server_identity = Identity {
+            certificate: certificate(server_leaf)?,
+            private_key: key(server_leaf)?,
+        };
+        let client_identity = Identity {
+            certificate: certificate(client_leaf)?,
+            private_key: key(client_leaf)?,
+        };
+        let server_roots = roots()?;
+        let client_roots = roots()?;
+        std::thread::scope(|scope| -> Result<()> {
+            let worker = scope.spawn(move || (|| -> Result<()> {
+                let channel = server_policy.accept(server, server_identity, server_roots);
+                if success {
+                    let mut io = channel?;
+                    let mut request = [0; 4];
+                    io.read_exact(&mut request)?;
+                    assert_eq!(&request, b"ping");
+                    io.write_all(b"pong")?;
+                    io.flush()?;
+                } else if client_leaf == "other-client" {
+                    assert!(matches!(channel, Err(e) if e.to_string() == "unexpected channel or unpinned certificate"));
+                } else {
+                    assert!(channel.is_err());
+                }
+                Ok(())
+            })().map_err(|e| e.to_string()));
+            let channel = client_policy.connect(client, client_identity, client_roots);
+            if success {
+                let mut io = channel?;
+                io.write_all(b"ping")?;
+                io.flush()?;
+                let mut response = [0; 4];
+                io.read_exact(&mut response)?;
+                assert_eq!(&response, b"pong");
+            } else if server_leaf == "other-server" {
+                assert!(
+                    matches!(channel, Err(e) if e.to_string() == "unexpected channel or unpinned certificate")
+                );
+            } else {
+                assert!(channel.is_err());
+            }
+            worker
+                .join()
+                .map_err(|_| "tenant-policy TLS server thread failed")??;
+            Ok(())
+        })?;
+    }
+    println!(
+        "Local V2 tenant policy admitted approved TLS peers and refused other CA-valid leaves: OK"
+    );
+    Ok(())
+}
