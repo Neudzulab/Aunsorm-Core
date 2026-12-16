@@ -1,4 +1,6 @@
 # Start services with local builds only
+# One image at a time: parallel Rust release builds can exhaust RAM (prod VPS hang 2026-12-16).
+$env:COMPOSE_PARALLEL_LIMIT = "1"
 Write-Host "🚀 Starting Aunsorm microservices..." -ForegroundColor Green
 
 # Use --build to ensure local images are used, not pulled from registry

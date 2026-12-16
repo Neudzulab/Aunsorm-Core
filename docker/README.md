@@ -64,3 +64,9 @@ These short-lived workflow artifacts are not a release, a signed provenance
 attestation or a registry package. The workflow does not push to a registry,
 publish a release or modify a deployment. It tests startup, not production
 attestation, persisted-state migration, or post-quantum session negotiation.
+
+## Building on the production VPS
+
+Building on the production VPS: one image at a time, `CARGO_BUILD_JOBS=2` (the Dockerfile default); prefer building elsewhere and pulling.
+Parallel Rust release builds next to running containers exhausted RAM and hung the host (2026-12-16). Use
+`COMPOSE_PARALLEL_LIMIT=1 docker compose build <service>` per service; raise `--build-arg CARGO_BUILD_JOBS=N` only on a dedicated build machine.

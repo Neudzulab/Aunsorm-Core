@@ -1,6 +1,10 @@
 # syntax=docker/dockerfile:1
 
 FROM rustlang/rust:nightly AS builder
+# Cap cargo parallelism so one image build cannot exhaust RAM on small hosts.
+# Override for fast CI/dev machines: --build-arg CARGO_BUILD_JOBS=8
+ARG CARGO_BUILD_JOBS=2
+ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
 
 # Build arguments (varsayılan değerler)
 ARG ENABLE_OTEL=false

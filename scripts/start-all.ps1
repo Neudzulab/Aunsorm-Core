@@ -94,6 +94,7 @@ function Build-Services {
     try {
         foreach ($service in $ServicesToBuild) {
             Write-Status "Building $service..." "Blue"
+            $env:COMPOSE_PARALLEL_LIMIT = "1"
             docker-compose build $service
             if ($LASTEXITCODE -ne 0) {
                 Write-Error "Failed to build $service"

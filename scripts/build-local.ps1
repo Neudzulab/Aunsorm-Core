@@ -1,4 +1,6 @@
 # Build all services locally without pulling from registry
+# One image at a time: parallel Rust release builds can exhaust RAM (prod VPS hang 2026-12-16).
+$env:COMPOSE_PARALLEL_LIMIT = "1"
 Write-Host "🏗️ Building all Aunsorm services locally..." -ForegroundColor Green
 
 # Build each service individually
