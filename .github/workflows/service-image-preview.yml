@@ -12,6 +12,8 @@ on:
       - 'crates/**'
       - 'docker/preview-service-image.sh'
       - 'docker/verify-service-preview.py'
+      - 'docker/verify-service-preview-bundle.py'
+      - 'docker/test_verify_service_preview_bundle.py'
       - 'docker/Dockerfile.auth'
       - 'docker/Dockerfile.e2ee'
       - 'docker/Dockerfile.id'
@@ -27,6 +29,8 @@ on:
       - 'crates/**'
       - 'docker/preview-service-image.sh'
       - 'docker/verify-service-preview.py'
+      - 'docker/verify-service-preview-bundle.py'
+      - 'docker/test_verify_service_preview_bundle.py'
       - 'docker/Dockerfile.auth'
       - 'docker/Dockerfile.e2ee'
       - 'docker/Dockerfile.id'
@@ -49,6 +53,9 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           persist-credentials: false
+      - name: Test offline preview bundle verification
+        if: matrix.service == 'auth'
+        run: python3 -m unittest discover -s docker -p test_verify_service_preview_bundle.py -v
       - name: Build, start on a disabled network, and export
         env:
           SERVICE: ${{ matrix.service }}
