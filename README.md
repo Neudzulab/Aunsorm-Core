@@ -43,3 +43,26 @@ See [GitHub Actions](https://github.com/Neudzulab/Aunsorm-Core/actions) for buil
 Aunsorm Core is the new public source repository. [Aunsorm Security Platform](https://github.com/Neudzulab/Aunsorm-Security-Platform) keeps the earlier Git history and [previous releases](https://github.com/Neudzulab/Aunsorm-Security-Platform/releases). Existing installation and dependency URLs have not been redirected by this change. The code remains under the [Apache License 2.0](LICENSE).
 
 **Türkçe özet:** Aunsorm Core, dosya ve veri paketlerini şifrelemek, anahtarları yönetmek ve JWT/sertifika işlemleri yapmak için kullanılan Rust araç takımıdır. Yukarıdaki komutlarla sunucu kurmadan başlayabilirsin. ML-KEM desteği deneysel ve isteğe bağlıdır; mevcut oturumları kendiliğinden post-kuantum korumalı yapmaz.
+
+### Verify a signed service preview inventory
+
+If a publisher provides a detached Ed25519 signature for the four service archives,
+verify it before loading the images. Obtain the expected source commit, Git tree,
+and DER public-key SHA-256 from a trusted channel independent of the download.
+Keep the extracted archives in a dedicated directory writable only by you.
+The key and signature go outside that directory.
+
+```sh
+python3 docker/verify-service-preview-bundle.py ./previews \
+  --commit "$EXPECTED_COMMIT" --tree "$EXPECTED_TREE" \
+  --signature inventory.sig --signer-der signer.der \
+  --signer-sha256 "$TRUSTED_SIGNER_DER_SHA256"
+```
+
+The signature is over the exact UTF-8 inventory bytes emitted by the unsigned
+command (compact sorted JSON with a final LF). Verification requires OpenSSL
+with Ed25519 support. Without the three signature options the tool checks
+bundle consistency only; it does not authenticate a publisher. Ordinary CI
+previews are unsigned. A valid signature authenticates the inventory under
+the pinned key; it does not by itself establish builder identity, freshness,
+or release status.

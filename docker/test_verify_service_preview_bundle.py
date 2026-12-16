@@ -1,5 +1,6 @@
 """Exercise the operator entry point using tiny, non-executable fixture images."""
 
+import gzip
 import hashlib
 import io
 import json
@@ -59,9 +60,9 @@ class PreviewBundleTest(unittest.TestCase):
             for name in names
         ), encoding="ascii")
 
-    def run_check(self, tree=TREE):
+    def run_check(self, tree=TREE, args=()):
         return subprocess.run(
-            [sys.executable, str(SCRIPT), str(self.root), "--commit", COMMIT, "--tree", tree],
+            [sys.executable, str(SCRIPT), str(self.root), "--commit", COMMIT, "--tree", tree, *args],
             capture_output=True, text=True, check=False,
         )
 
@@ -81,6 +82,53 @@ class PreviewBundleTest(unittest.TestCase):
         archive = "auth-image.tar.gz"
         self.assertEqual(result["images"]["auth"]["archive_sha256"],
                          hashlib.sha256((self.folder("auth") / archive).read_bytes()).hexdigest())
+
+    def signed_fixture(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        manifest = root / "manifest"
+        manifest.write_bytes(self.run_check().stdout.encode("ascii"))
+        key = root / "synthetic-private.pem"
+        pub = root / "public.der"
+        sig = root / "manifest.sig"
+        for command in (
+            ["genpkey", "-algorithm", "ED25519", "-out", str(key)],
+            ["pkey", "-in", str(key), "-pubout", "-outform", "DER", "-out", str(pub)],
+            ["pkeyutl", "-sign", "-rawin", "-inkey", str(key), "-in", str(manifest),
+             "-out", str(sig)],
+        ):
+            subprocess.run(["openssl", *command], capture_output=True, check=True)
+        return ("--signature", str(sig), "--signer-der", str(pub), "--signer-sha256",
+                hashlib.sha256(pub.read_bytes()).hexdigest())
+
+    def test_accepts_signature_and_independent_signer_pin(self):
+        output = self.run_check()
+        verified = self.run_check(args=self.signed_fixture())
+        self.assertEqual(verified.returncode, 0, verified.stderr)
+        self.assertEqual(verified.stdout, output.stdout)
+
+    def test_rejects_untrusted_pin_and_incomplete_signature_arguments(self):
+        args = self.signed_fixture()
+        for invalid in (args[:-1] + ("f" * 64,), args[:2]):
+            with self.subTest(invalid=invalid):
+                run = self.run_check(args=invalid)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertEqual(run.stdout, "")
+
+    def test_rejects_changed_archive_even_with_updated_local_checksum(self):
+        args = self.signed_fixture()
+        archive = self.folder("auth") / "auth-image.tar.gz"
+        # An empty gzip member changes the archive bytes but not its image contents.
+        with archive.open("ab") as stream:
+            stream.write(gzip.compress(b""))
+        self.write_checksums("auth")
+        unsigned = self.run_check()
+        self.assertEqual(unsigned.returncode, 0, unsigned.stderr)
+        rejected = self.run_check(args=args)
+        self.assertEqual(rejected.returncode, 1)
+        self.assertEqual(rejected.stdout, "")
+        self.assertIn("signature verification failed", rejected.stderr)
 
     def test_rejects_unexpected_tree(self):
         self.rejected("source identity mismatch", tree="c" * 40)
