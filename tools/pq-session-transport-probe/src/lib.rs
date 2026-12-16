@@ -12,6 +12,8 @@ use std::{
 };
 
 mod bound;
+#[cfg(feature = "calibration-v2")]
+pub mod calibrated;
 #[cfg(test)]
 mod fixture;
 

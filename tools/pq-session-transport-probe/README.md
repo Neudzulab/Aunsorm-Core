@@ -47,3 +47,10 @@ validates the configured server name. Callers must enforce connection and I/O
 deadlines. There is no automatic listener, system trust fallback, key export,
 or ratchet packet support in this interface; it returns authenticated TLS I/O.
 The fixture record codec above is compiled only in tests.
+
+The optional `calibration-v2` feature accepts a typed Core V2 context from
+each endpoint's trusted configuration. Over TLS it confirms only the context
+commitment, not the note or salts. A different tenant, organization salt or
+normalized note stops the connection before application I/O. This does not
+verify an issuer assertion or provision tenant permissions; those remain
+the caller's responsibility. It does not derive or transmit a coordinate.

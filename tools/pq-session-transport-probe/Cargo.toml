@@ -7,7 +7,11 @@ publish = false
 
 [workspace]
 
+[features]
+calibration-v2 = ["dep:aunsorm-core"]
+
 [dependencies]
+aunsorm-core = { path = "../../crates/core", optional = true }
 rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "std"] }
 
 [dev-dependencies]

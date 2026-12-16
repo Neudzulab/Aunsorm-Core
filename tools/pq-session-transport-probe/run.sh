@@ -21,4 +21,4 @@ for name in server client other-client other-server ed-client ed-server; do
   openssl x509 -req -in "$name.csr" -CA ca.crt -CAkey ca.pem -CAcreateserial -days 2 -extfile "$name.ext" -outform DER -out "$name.der"
   openssl pkcs8 -topk8 -nocrypt -in "$name.pem" -outform DER -out "$name.key.der"
 done
-AUNSORM_PQ_FIXTURE_DIR="$fixture" cargo test --locked --manifest-path "$here/Cargo.toml" -- --nocapture
+AUNSORM_PQ_FIXTURE_DIR="$fixture" cargo test --locked --features calibration-v2 --manifest-path "$here/Cargo.toml" -- --nocapture
