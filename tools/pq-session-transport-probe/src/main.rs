@@ -1,21 +1,30 @@
 #![forbid(unsafe_code)]
 
-use std::{error::Error, fs, io::Cursor, sync::Arc};
+use std::{
+    error::Error,
+    fs,
+    io::Cursor,
+    net::{TcpListener, TcpStream},
+    sync::Arc,
+    time::Duration,
+};
 
-use aunsorm_core::SessionRatchet;
 use rustls::{
     client::Resumption,
     crypto::{aws_lc_rs, CryptoProvider, WebPkiSupportedAlgorithms},
     pki_types::{CertificateDer, PrivateKeyDer, ServerName},
     server::WebPkiClientVerifier,
-    ClientConfig, ClientConnection, Connection, HandshakeKind, NamedGroup, ProtocolVersion,
-    RootCertStore, ServerConfig, ServerConnection, SignatureScheme, SupportedProtocolVersion,
+    ClientConfig, ClientConnection, Connection, RootCertStore, ServerConfig, ServerConnection,
+    SignatureScheme, SupportedProtocolVersion,
 };
-use zeroize::Zeroizing;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-const ALPN: &[u8] = b"aunsorm-pq-rustls/1";
-const LABEL: &[u8] = b"EXPORTER-Aunsorm-rustls-pq-reference-v1";
+const ALPN: &[u8] = b"aunsorm-pq-rustls/2";
+mod bound;
+use bound::BoundSession;
+
+const CONTEXT_A: [u8; 32] = [1; 32];
+const CONTEXT_B: [u8; 32] = [2; 32];
 const VERSIONS: &[&SupportedProtocolVersion] = &[&rustls::version::TLS13];
 
 fn provider(strict_group: bool) -> Result<Arc<CryptoProvider>> {
@@ -112,76 +121,75 @@ fn handshake(client: &mut Connection, server: &mut Connection) -> Result<()> {
     Err("TLS did not complete".into())
 }
 
-fn authorized_export(
-    conn: &Connection,
-    peer: &CertificateDer<'_>,
-    context: &[u8],
-) -> Result<Zeroizing<[u8; 32]>> {
-    if conn.is_handshaking()
-        || conn.handshake_kind() != Some(HandshakeKind::Full)
-        || conn.protocol_version() != Some(ProtocolVersion::TLSv1_3)
-        || conn.alpn_protocol() != Some(ALPN)
-        || conn.negotiated_key_exchange_group().map(|g| g.name())
-            != Some(NamedGroup::X25519MLKEM768)
-        || conn.peer_certificates().and_then(|chain| chain.first()) != Some(peer)
-    {
-        return Err("unexpected channel or unpinned certificate".into());
-    }
-    let mut out = Zeroizing::new([0; 32]);
-    conn.export_keying_material(out.as_mut_slice(), LABEL, Some(context))?;
-    Ok(out)
-}
-
-fn derive_ratchet(
-    conn: &Connection,
-    peer: &CertificateDer<'_>,
-    context: &[u8],
-) -> Result<SessionRatchet> {
-    let root = authorized_export(conn, peer, context)?;
-    let session_id = conn.export_keying_material(
-        [0; 16],
-        b"EXPORTER-Aunsorm-rustls-pq-reference-session-id-v1",
-        Some(context),
-    )?;
-    Ok(SessionRatchet::new(*root, session_id, true))
-}
-
-fn positive() -> Result<Zeroizing<[u8; 32]>> {
+fn pair(
+    client_context: &[u8; 32],
+    server_context: &[u8; 32],
+) -> Result<(BoundSession, BoundSession)> {
     let (mut c, mut s) = (client(Some("client"), true, ALPN)?, server("server")?);
     handshake(&mut c, &mut s)?;
-    let mut client_ratchet = derive_ratchet(&c, &certificate("server")?, b"context-A")?;
-    let mut server_ratchet = derive_ratchet(&s, &certificate("client")?, b"context-A")?;
-    let mut other_context = derive_ratchet(&s, &certificate("client")?, b"context-B")?;
-    assert_eq!(client_ratchet.session_id(), server_ratchet.session_id());
-    assert_ne!(client_ratchet.session_id(), other_context.session_id());
-    for _ in 0..2 {
-        let client_step = client_ratchet.next_step()?;
-        let server_step = server_ratchet.next_step()?;
-        let other_step = other_context.next_step()?;
-        assert!(client_step.message_secret() == server_step.message_secret());
-        assert!(client_step.message_secret() != other_step.message_secret());
+    Ok((
+        BoundSession::bind(c, &certificate("server")?, client_context)?,
+        BoundSession::bind(s, &certificate("client")?, server_context)?,
+    ))
+}
+
+fn loopback_pair() -> Result<(BoundSession, BoundSession)> {
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let mut client_socket =
+        TcpStream::connect_timeout(&listener.local_addr()?, Duration::from_secs(3))?;
+    let (mut server_socket, _) = listener.accept()?;
+    let timeout = Some(Duration::from_secs(3));
+    for socket in [&client_socket, &server_socket] {
+        socket.set_read_timeout(timeout)?;
+        socket.set_write_timeout(timeout)?;
     }
-    let key = authorized_export(&c, &certificate("server")?, b"context-A")?;
-    assert!(
-        key.as_slice() == authorized_export(&s, &certificate("client")?, b"context-A")?.as_slice()
-    );
-    assert!(
-        key.as_slice() != authorized_export(&s, &certificate("client")?, b"context-B")?.as_slice()
-    );
-    Ok(key)
+    let (mut c, mut s) = (client(Some("client"), true, ALPN)?, server("server")?);
+    let server_result = std::thread::scope(|scope| {
+        let peer = scope.spawn(|| s.complete_io(&mut server_socket));
+        let client_result = c.complete_io(&mut client_socket);
+        (client_result, peer.join())
+    });
+    server_result.0?;
+    server_result
+        .1
+        .map_err(|_| "loopback server thread failed")??;
+    Ok((
+        BoundSession::bind(c, &certificate("server")?, &CONTEXT_A)?,
+        BoundSession::bind(s, &certificate("client")?, &CONTEXT_A)?,
+    ))
+}
+
+fn positive() -> Result<[u8; 16]> {
+    let (mut c, mut s) = loopback_pair()?;
+    assert_eq!(c.outbound.session_id(), s.inbound.session_id());
+    assert_eq!(s.outbound.session_id(), c.inbound.session_id());
+    assert_ne!(c.outbound.session_id(), c.inbound.session_id());
+    for _ in 0..2 {
+        let sent_by_client = c.outbound.next_step()?;
+        let received_by_server = s.inbound.next_step()?;
+        let sent_by_server = s.outbound.next_step()?;
+        let received_by_client = c.inbound.next_step()?;
+        assert!(sent_by_client.message_secret() == received_by_server.message_secret());
+        assert!(sent_by_server.message_secret() == received_by_client.message_secret());
+        assert!(sent_by_client.message_secret() != sent_by_server.message_secret());
+    }
+    Ok(c.outbound.session_id())
 }
 
 fn main() -> Result<()> {
     // Test-only keys and an isolated CA produced in a temporary directory.
-    assert!(positive()?.as_slice() != positive()?.as_slice());
+    assert_ne!(positive()?, positive()?);
+    let (mut c, mut s) = pair(&CONTEXT_A, &CONTEXT_B)?;
+    assert_ne!(c.outbound.session_id(), s.inbound.session_id());
+    assert!(c.outbound.next_step()?.message_secret() != s.inbound.next_step()?.message_secret());
     let mut unpinned = client(Some("other-client"), true, ALPN)?;
     let mut srv = server("server")?;
     handshake(&mut unpinned, &mut srv)?;
-    assert!(authorized_export(&srv, &certificate("client")?, b"context-A").is_err());
+    assert!(BoundSession::bind(srv, &certificate("client")?, &CONTEXT_A).is_err());
     let mut cli = client(Some("client"), true, ALPN)?;
     let mut wrong_server = server("other-server")?;
     handshake(&mut cli, &mut wrong_server)?;
-    assert!(authorized_export(&cli, &certificate("server")?, b"context-A").is_err());
+    assert!(BoundSession::bind(cli, &certificate("server")?, &CONTEXT_A).is_err());
     assert!(handshake(&mut client(None, true, ALPN)?, &mut server("server")?).is_err());
     assert!(handshake(
         &mut client(Some("client"), false, ALPN)?,
@@ -204,7 +212,7 @@ fn main() -> Result<()> {
     )
     .is_err());
     println!(
-        "Rustls mutual ML-DSA-65, hybrid group and contextual exporter and Core ratchet steps: OK"
+        "Rustls mutual ML-DSA-65, hybrid group and contextual exporter and two directional Core ratchets over loopback: OK"
     );
     Ok(())
 }
