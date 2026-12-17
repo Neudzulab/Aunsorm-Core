@@ -4462,6 +4462,9 @@ async fn ml_dsa_overlap_preserves_old_tokens_without_signing_with_the_old_key() 
     assert_eq!(keys[2]["kid"], "previous");
     assert!(keys[2].get("priv").is_none() && keys[2].get("d").is_none());
     assert!(remote_verify(&overlap, &old_token).await.valid);
+    let replay = remote_verify(&overlap, &old_token).await;
+    assert!(!replay.valid);
+    assert_eq!(replay.error.as_deref(), Some("Token replay detected"));
     let new_token = issue_media_token(&overlap).await;
     assert_eq!(token_header(&new_token)["kid"], "current");
     assert!(remote_verify(&overlap, &new_token).await.valid);
@@ -4469,7 +4472,12 @@ async fn ml_dsa_overlap_preserves_old_tokens_without_signing_with_the_old_key() 
     drop(overlap);
 
     let retired = start(config().with_ml_dsa(new(), true).expect("retired config"));
-    assert!(!remote_verify(&retired, &old_for_retirement).await.valid);
+    let old_result = remote_verify(&retired, &old_for_retirement).await;
+    assert!(!old_result.valid);
+    assert_eq!(
+        old_result.error.as_deref(),
+        Some("Unknown key id: previous")
+    );
     assert!(remote_verify(&retired, &new_for_retirement).await.valid);
 }
 
