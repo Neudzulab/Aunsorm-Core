@@ -5869,14 +5869,19 @@ fn jwt_key_id_policy_matches_replay_and_stateless_paths() {
     use ed25519_dalek::Signer as _;
 
     let key = aunsorm_jwt::Ed25519KeyPair::generate("test-server").expect("key");
+    let mut claims = Claims::new();
+    claims.issuer = Some("https://aunsorm.test".into());
+    claims.audience = Some(Audience::Single("test-audience".into()));
+    claims.extras.insert("role".into(), Value::from("service"));
+    claims
+        .extras
+        .insert("grantType".into(), Value::from("client_credentials"));
+    claims
+        .extras
+        .insert("clientId".into(), Value::from("service-client"));
+    let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).expect("service claims"));
     let sign = |header: &[u8]| {
-        let input = format!(
-            "{}.{}",
-            URL_SAFE_NO_PAD.encode(header),
-            URL_SAFE_NO_PAD.encode(
-                br#"{"iss":"https://aunsorm.test","aud":"test-audience","role":"service","grantType":"client_credentials","clientId":"service-client"}"#
-            )
-        );
+        let input = format!("{}.{payload}", URL_SAFE_NO_PAD.encode(header));
         let signature = key.signing_key().sign(input.as_bytes()).to_bytes();
         format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature))
     };
@@ -5907,10 +5912,18 @@ fn jwt_key_id_policy_matches_replay_and_stateless_paths() {
                 axum::http::header::AUTHORIZATION,
                 format!("Bearer {token}").parse().expect("bearer header"),
             );
-            assert_eq!(
-                crate::service_auth::authorize(&state, &headers, &config).is_ok(),
-                allowed
-            );
+            let result = crate::service_auth::authorize(&state, &headers, &config);
+            if allowed {
+                result.expect("signed service token should be authorized");
+            } else {
+                assert_eq!(
+                    result
+                        .expect_err("missing kid should be unauthorized")
+                        .into_response()
+                        .status(),
+                    axum::http::StatusCode::UNAUTHORIZED
+                );
+            }
         }
     }
 }
