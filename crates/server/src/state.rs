@@ -14,7 +14,9 @@ use aunsorm_core::{
     },
     CoreError, SessionRatchet,
 };
-use aunsorm_jwt::{InMemoryJtiStore, JtiStore, Jwk, Jwks, JwtSigner, JwtVerifier, SqliteJtiStore};
+use aunsorm_jwt::{
+    InMemoryJtiStore, JtiStore, Jwk, Jwks, JwtSigner, JwtVerifier, SqliteJtiStore, VerificationKey,
+};
 use aunsorm_mdm::{
     CertificateDistributionPlan, DevicePlatform, EnrollmentMode, MdmDirectory, MdmError,
     PolicyDocument, PolicyRule,
@@ -1801,6 +1803,8 @@ impl ServerState {
             token_ttl,
             strict,
             key_pair,
+            ml_dsa_key,
+            sign_with_ml_dsa,
             ledger,
             fabric: fabric_chaincode,
             fabric_gateway_url,
@@ -1811,17 +1815,27 @@ impl ServerState {
             revocation_webhook,
             cors,
         } = config;
-        let signer = JwtSigner::new(key_pair.clone());
+        // Ed25519 stays the transparency-log key. An optional ML-DSA-65 key is
+        // published in the JWKS and accepted by the verifier; it signs new tokens
+        // only with AUNSORM_JWT_SIGNING_ALG=ML-DSA-65 (Aunsorm PQ plan, Evre 2).
         let public = key_pair.public_key();
         let public_jwk = public.to_jwk();
+        let mut verification_keys = vec![VerificationKey::Ed25519(public.clone())];
+        let mut jwks_keys = vec![public_jwk.clone()];
+        if let Some(ml_dsa) = &ml_dsa_key {
+            verification_keys.push(VerificationKey::MlDsa65(ml_dsa.public_key()));
+            jwks_keys.push(ml_dsa.to_jwk());
+        }
+        let signer = match ml_dsa_key {
+            Some(ml_dsa) if sign_with_ml_dsa => JwtSigner::new_ml_dsa_65(ml_dsa),
+            _ => JwtSigner::new(key_pair.clone()),
+        };
         let store: Arc<dyn JtiStore> = match &ledger {
             LedgerBackend::Memory => Arc::new(InMemoryJtiStore::default()),
             LedgerBackend::Sqlite(path) => Arc::new(SqliteJtiStore::open(path)?),
         };
-        let verifier = JwtVerifier::new(vec![public.clone()]).with_store(store);
-        let jwks = Jwks {
-            keys: vec![public_jwk.clone()],
-        };
+        let verifier = JwtVerifier::new(verification_keys).with_store(store);
+        let jwks = Jwks { keys: jwks_keys };
 
         let role_directory = default_role_directory(strict)?;
         let mfa_directory = default_mfa_directory(strict)?;

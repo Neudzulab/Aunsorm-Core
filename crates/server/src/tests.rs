@@ -281,6 +281,15 @@ fn setup_state_with_profile(
     calibration_override: Option<String>,
     webhook: Option<RevocationWebhookConfig>,
 ) -> Arc<ServerState> {
+    let config = test_config(strict, calibration_override, webhook);
+    Arc::new(ServerState::try_new(config).expect("state"))
+}
+
+fn test_config(
+    strict: bool,
+    calibration_override: Option<String>,
+    webhook: Option<RevocationWebhookConfig>,
+) -> ServerConfig {
     const ROLE_BINDINGS_JSON: &str = r#"{"alice":["user","admin"],"client:demo-client":["service","user"],"client:webapp-123":["user"]}"#;
     const MFA_SECRETS_JSON: &str =
         r#"{"alice":{"secret":"YWRtaW4tc2hhcmVkLXNlY3JldC1vdHA=","digits":6}}"#;
@@ -317,7 +326,7 @@ fn setup_state_with_profile(
         std::env::set_var("AUNSORM_ROLE_BINDINGS", ROLE_BINDINGS_JSON);
         std::env::set_var("AUNSORM_MFA_SECRETS", MFA_SECRETS_JSON);
     }
-    let config = ServerConfig::new(
+    ServerConfig::new(
         "127.0.0.1:0".parse::<SocketAddr>().expect("addr"),
         "https://issuer",
         "aunsorm-audience",
@@ -338,8 +347,7 @@ fn setup_state_with_profile(
         webhook,
         None,
     )
-    .expect("config");
-    Arc::new(ServerState::try_new(config).expect("state"))
+    .expect("config")
 }
 
 type WebhookSender = Arc<AsyncMutex<Option<oneshot::Sender<(HeaderMap, Vec<u8>)>>>>;
@@ -4276,4 +4284,131 @@ async fn server_side_helpers_require_service_caller() {
     )
     .await;
     assert_ne!(status, StatusCode::UNAUTHORIZED);
+}
+
+// ── ML-DSA-65 JWT keys (Aunsorm PQ plan, Evre 2) ─────────────────────────────
+
+async fn issue_media_token(app: &axum::Router) -> String {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/security/generate-media-token")
+                .header(INTERNAL_SECRET_HEADER, TEST_INTERNAL_SECRET)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "roomId": "room-pq", "identity": "participant-pq" }).to_string(),
+                ))
+                .expect("request"),
+        )
+        .await
+        .expect("token response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("token body");
+    let token: MediaTokenResponseBody = serde_json::from_slice(&body).expect("token json");
+    token.token
+}
+
+async fn remote_verify(app: &axum::Router, token: &str) -> JwtVerifyResponseBody {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/security/jwt-verify")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "token": token }).to_string()))
+                .expect("verify request"),
+        )
+        .await
+        .expect("verify response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("verify body");
+    serde_json::from_slice(&body).expect("verify json")
+}
+
+fn token_header(token: &str) -> serde_json::Value {
+    use base64::Engine as _;
+    let header = token.split('.').next().expect("header");
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(header)
+        .expect("base64url");
+    serde_json::from_slice(&raw).expect("header json")
+}
+
+#[tokio::test]
+async fn ml_dsa_key_is_published_but_eddsa_signing_stays_default() {
+    let key = aunsorm_jwt::MlDsa65KeyPair::from_seed("test-mldsa65", [9_u8; 32]);
+    let config = test_config(false, None, None)
+        .with_ml_dsa(key, false)
+        .expect("ml-dsa config");
+    let state = Arc::new(ServerState::try_new(config).expect("state"));
+    let app = build_router(&state);
+
+    let (status, jwks) = send_json(&app, "GET", "/.well-known/jwks.json", None, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    let keys = jwks["keys"].as_array().expect("keys");
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[0]["kty"], "OKP");
+    assert_eq!(keys[1]["kty"], "AKP");
+    assert_eq!(keys[1]["alg"], "ML-DSA-65");
+    assert_eq!(keys[1]["kid"], "test-mldsa65");
+    assert!(keys[1].get("priv").is_none() && keys[1].get("d").is_none());
+
+    let token = issue_media_token(&app).await;
+    assert_eq!(token_header(&token)["alg"], "EdDSA");
+    assert!(remote_verify(&app, &token).await.valid);
+
+    // Ed25519-only consumers still read the JWKS.
+    let parsed: aunsorm_jwt::Jwks = serde_json::from_value(jwks).expect("jwks");
+    assert_eq!(parsed.to_map().expect("ed25519 map").len(), 1);
+}
+
+#[tokio::test]
+async fn ml_dsa_signing_issues_and_verifies_post_quantum_tokens() {
+    let key = aunsorm_jwt::MlDsa65KeyPair::from_seed("test-mldsa65", [9_u8; 32]);
+    let config = test_config(false, None, None)
+        .with_ml_dsa(key, true)
+        .expect("ml-dsa config");
+    let state = Arc::new(ServerState::try_new(config).expect("state"));
+    let app = build_router(&state);
+
+    let token = issue_media_token(&app).await;
+    let header = token_header(&token);
+    assert_eq!(header["alg"], "ML-DSA-65");
+    assert_eq!(header["kid"], "test-mldsa65");
+
+    let remote = remote_verify(&app, &token).await;
+    assert!(
+        remote.valid,
+        "jwt-verify accepts ML-DSA-65: {:?}",
+        remote.error
+    );
+
+    let (_, jwks) = send_json(&app, "GET", "/.well-known/jwks.json", None, &[]).await;
+    let parsed: aunsorm_jwt::Jwks = serde_json::from_value(jwks).expect("jwks");
+    let verifier = aunsorm_jwt::JwtVerifier::from_jwks(&parsed).expect("verifier");
+    verifier
+        .verify(
+            &token,
+            &aunsorm_jwt::VerificationOptions {
+                issuer: Some("https://issuer".to_owned()),
+                require_jti: false,
+                ..aunsorm_jwt::VerificationOptions::default()
+            },
+        )
+        .expect("verifies with the published ML-DSA key");
+}
+
+#[test]
+fn ml_dsa_kid_must_differ_from_ed25519_kid() {
+    let key = aunsorm_jwt::MlDsa65KeyPair::from_seed("test", [9_u8; 32]);
+    assert!(test_config(false, None, None)
+        .with_ml_dsa(key, true)
+        .is_err());
 }

@@ -5368,7 +5368,8 @@ pub(super) fn build_router_for_service_mode(
     router.with_state(state.clone())
 }
 
-/// `GET /.well-known/jwks.json`: Ed25519 public keys (RFC 7517, OKP).
+/// `GET /.well-known/jwks.json`: the Ed25519 key (RFC 7517, OKP) and, when
+/// configured, the ML-DSA-65 key (`kty: "AKP"`).
 async fn jwks_document(State(state): State<Arc<ServerState>>) -> Response {
     let mut response = Json(state.jwks().clone()).into_response();
     response.headers_mut().insert(
