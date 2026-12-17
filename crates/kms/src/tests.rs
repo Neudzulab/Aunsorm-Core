@@ -1002,7 +1002,13 @@ fn protected_mlkem_seed_local_backend() {
         exercise_protected_packet(&client, &record, &expected, &recipient);
         #[cfg(feature = "kms-managed-pq")]
         if algorithm == SeedAlgorithm::MlKem768 {
-            exercise_managed_packet(&client, &record, &expected, &public);
+            let managed_seed = MlKemSeedContext {
+                generation: 7,
+                ..expected
+            };
+            let managed_record =
+                seal_seed_fixture(&key, &managed_seed, &public, suite, &wrapping_key, &mut native);
+            exercise_managed_packet(&client, &managed_record, &managed_seed, &public);
         }
         for index in 0..record.len() {
             let mut altered = record;
@@ -1410,45 +1416,33 @@ fn exercise_managed_packet(
     };
     use aunsorm_core::{calibration::calib_from_text, salts::Salts, KdfPreset, KdfProfile};
     use aunsorm_packet::{AeadAlgorithm, DecryptParams, EncryptParams};
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use ed25519_dalek::{Signer, SigningKey};
-
-    let issuer = SigningKey::from_bytes(&[17; 32]);
-    let verifier = issuer.verifying_key();
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../tests/fixtures/managed_pq_case_v2.json")).unwrap();
+    let expected = &fixture["expected_binding"];
+    let binding = |key: &str| expected[key].as_str().unwrap();
+    let verifier_bytes = hex::decode(fixture["public_key_hex"].as_str().unwrap()).unwrap();
+    let verifier = VerifyingKey::from_bytes(&verifier_bytes.try_into().unwrap()).unwrap();
+    let calibration_sha256: [u8; 32] = hex::decode(binding("calibration_sha256"))
+        .unwrap()
+        .try_into()
+        .unwrap();
     let scope = ManagedPacketScope {
-        application: "example",
-        deployment: "example-test",
-        license_id: "550e8400-e29b-41d4-a716-446655440000",
-        calibration_sha256: &[42; 32],
-        key_ref: "example/keys/1",
+        application: binding("application"),
+        deployment: binding("deployment"),
+        license_id: binding("license_id"),
+        calibration_sha256: &calibration_sha256,
+        key_ref: binding("key_ref"),
         seed,
         public_key,
         seed_record,
     };
-    let claims = serde_json::json!({
-        "iss": "https://case.example.test", "aud": "urn:aunsorm:managed-pq:example",
-        "sub": scope.deployment, "jti": "0123456789abcdef0123456789abcdef",
-        "iat": 100, "nbf": 100, "exp": 86500, "licenseVersion": 2,
-        "operation": "managed-pq:write", "licenseId": scope.license_id,
-        "profile": "mlkem768-v2", "calibrationSha256": hex::encode(scope.calibration_sha256),
-        "rotation": {"generation": 1, "keyRef": scope.key_ref}
-    });
-    let header = URL_SAFE_NO_PAD
-        .encode(br#"{"alg":"EdDSA","kid":"fixture","typ":"aunsorm-managed-pq+jwt"}"#);
-    let signed = format!(
-        "{header}.{}",
-        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap())
-    );
-    let jws = format!(
-        "{signed}.{}",
-        URL_SAFE_NO_PAD.encode(issuer.sign(signed.as_bytes()).to_bytes())
-    );
+    assert_eq!(expected["generation"].as_u64(), Some(seed.generation));
     let grant = ManagedWriteGrant {
-        compact_jws: &jws,
+        compact_jws: fixture["jws"].as_str().unwrap(),
         verifying_key: &verifier,
-        issuer: "https://case.example.test",
-        kid: "fixture",
-        now: 400,
+        issuer: binding("issuer"),
+        kid: binding("kid"),
+        now: fixture["now"].as_u64().unwrap(),
     };
     let (calibration, _) = calib_from_text(b"fixture-org-salt", "managed packet").unwrap();
     let salts = Salts::new(vec![1; 16], vec![2; 16], vec![3; 16]).unwrap();
@@ -1467,7 +1461,7 @@ fn exercise_managed_packet(
     };
     let packet = seal_managed_packet(client, &scope, &grant, &write).unwrap();
     let expired = ManagedWriteGrant {
-        now: 86_500,
+        now: grant.now + 86_400,
         ..grant
     };
     assert!(seal_managed_packet(client, &scope, &expired, &write).is_err());
@@ -1501,5 +1495,11 @@ fn exercise_managed_packet(
         ..scope
     };
     assert!(open_managed_packet(client, &wrong_scope, &read).is_err());
-    assert!(seal_managed_packet(client, &wrong_scope, &expired, &write).is_err());
+    assert!(seal_managed_packet(client, &wrong_scope, &grant, &write).is_err());
+    let other_issuer = SigningKey::from_bytes(&[18; 32]).verifying_key();
+    let wrong_signature_key = ManagedWriteGrant {
+        verifying_key: &other_issuer,
+        ..grant
+    };
+    assert!(seal_managed_packet(client, &scope, &wrong_signature_key, &write).is_err());
 }
