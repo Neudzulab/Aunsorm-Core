@@ -909,3 +909,41 @@ fn token_without_kid_uses_first_key_and_its_algorithm() {
         Err(JwtError::UnsupportedAlgorithm(_))
     ));
 }
+
+#[test]
+fn explicit_key_id_policy_preserves_legacy_default_and_checks_signed_tokens() {
+    use ed25519_dalek::Signer as _;
+
+    let mut rng = StdRng::seed_from_u64(37);
+    let key = Ed25519KeyPair::generate_with_rng("legacy", &mut rng).expect("key");
+    let compatibility = JwtVerifier::new([key.public_key()]);
+    let strict = compatibility.clone().with_required_key_id();
+    let options = mldsa_options();
+    let payload = encode_segment(&serde_json::to_vec(&mldsa_claims()).expect("claims"));
+    let sign = |header: &[u8]| {
+        let header = encode_segment(header);
+        let input = format!("{header}.{payload}");
+        let signature = key.signing_key().sign(input.as_bytes()).to_bytes();
+        format!("{input}.{}", encode_segment(&signature))
+    };
+
+    for header in [
+        br#"{"alg":"EdDSA","typ":"JWT"}"#.as_slice(),
+        br#"{"alg":"EdDSA","typ":"JWT","kid":null}"#.as_slice(),
+    ] {
+        let token = sign(header);
+        assert!(compatibility.verify(&token, &options).is_ok());
+        assert!(matches!(
+            strict.verify(&token, &options),
+            Err(JwtError::MissingKeyId)
+        ));
+    }
+
+    let known = sign(br#"{"alg":"EdDSA","typ":"JWT","kid":"legacy"}"#);
+    assert!(strict.verify(&known, &options).is_ok());
+    let unknown = sign(br#"{"alg":"EdDSA","typ":"JWT","kid":"other"}"#);
+    assert!(matches!(
+        strict.verify(&unknown, &options),
+        Err(JwtError::UnknownKey(kid)) if kid == "other"
+    ));
+}

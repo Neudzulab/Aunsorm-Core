@@ -73,6 +73,17 @@ impl JwtVerifier {
         self
     }
 
+    /// Require an explicit protected header `kid` instead of using the first
+    /// configured key for older tokens without one.
+    ///
+    /// Existing verifiers keep their compatibility default unless they opt in.
+    /// This does not change the accepted algorithms or token format.
+    #[must_use]
+    pub fn with_required_key_id(mut self) -> Self {
+        self.default_kid = None;
+        self
+    }
+
     /// JWT'yi doğrular ve claim'leri döndürür.
     ///
     /// # Errors
