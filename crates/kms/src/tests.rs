@@ -1491,6 +1491,20 @@ fn exercise_managed_packet(
         ..read
     };
     assert!(open_managed_packet(client, &scope, &wrong_row).is_err());
+    let wrong_recipient = DecryptParams {
+        aad: b"row:42 sender:1 recipient:3",
+        ..read
+    };
+    assert!(open_managed_packet(client, &scope, &wrong_recipient).is_err());
+    let mismatched_seed = crate::MlKemSeedContext {
+        recipient_id: [99; 16],
+        ..*seed
+    };
+    let wrong_kms_recipient = ManagedPacketScope {
+        seed: &mismatched_seed,
+        ..scope
+    };
+    assert!(open_managed_packet(client, &wrong_kms_recipient, &read).is_err());
     let corrupt = DecryptParams {
         packet: "not-a-packet",
         ..read
