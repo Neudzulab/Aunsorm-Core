@@ -363,8 +363,9 @@ impl ManagedPacketScope<'_> {
     }
 }
 
-/// Seal one record under the configured current managed key. No grace or
-/// classical fallback. Use canonical per-record AAD in `params.aad`.
+/// Seal one record under the configured current managed key.
+///
+/// No grace or classical fallback. Use canonical per-record AAD in `params.aad`.
 /// The grant authorizes key selection; the existing packet implementation
 /// still performs its own calibration/KDF and maintained ML-KEM encapsulation.
 pub fn seal_managed_packet(
@@ -397,8 +398,9 @@ pub fn seal_managed_packet(
     Ok(encoded)
 }
 
-/// Open an existing managed record with its retained local key, regardless of
-/// the current license or issuer availability. Caller must enforce application
+/// Open an existing managed record with its retained local key.
+///
+/// This works regardless of the current license or issuer availability. Caller must enforce application
 /// authorization before invoking. An error never enters a classical decoder.
 pub fn open_managed_packet(
     client: &KmsClient,

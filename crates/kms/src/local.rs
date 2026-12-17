@@ -487,6 +487,22 @@ impl LocalBackend {
         }
     }
 
+    #[cfg(feature = "kms-mlkem-seed-provision")]
+    pub(crate) fn provision_mlkem_seed(
+        &self,
+        context: &crate::MlKemSeedContext,
+    ) -> Result<crate::ProvisionedMlKemSeed> {
+        // Same canonical ID rule and dedicated purpose as the reader.
+        let id = hex::encode(context.wrapping_key_id);
+        match self.keys.get(&id) {
+            Some(LocalKey::AesWrap {
+                key,
+                seed_only: true,
+            }) => crate::mlkem_seed::provision(context, key.as_ref()),
+            _ => Err(crate::mlkem_seed::invalid_record()),
+        }
+    }
+
     /// AES-256-GCM sarılmış anahtarı çözer.
     pub fn unwrap_key(&self, key_id: &str, ciphertext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
         if ciphertext.len() < 12 {

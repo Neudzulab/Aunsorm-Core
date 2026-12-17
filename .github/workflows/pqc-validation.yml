@@ -148,6 +148,8 @@ jobs:
         run: |
           cargo +1.100.1 test --locked -p aunsorm-kms --no-default-features
           cargo +1.100.1 test --locked -p aunsorm-kms --no-default-features --features kms-mlkem-seed
+          cargo +1.100.1 test --locked -p aunsorm-kms --no-default-features --features kms-mlkem-seed-provision provisioned_
+          CARGO_BUILD_JOBS=2 cargo +1.100.1 test --locked -p aunsorm-kms --no-default-features --features kms-managed-pq,kms-mlkem-seed-provision provisioned_
           cargo +1.100.1 test --locked -p aunsorm-kms --no-default-features --features kms-mlkem-packet protected_mlkem_seed_local_backend
           CARGO_BUILD_JOBS=2 cargo +1.100.1 test --locked -p aunsorm-kms --no-default-features --features kms-managed-pq
           CARGO_BUILD_JOBS=2 cargo +1.100.1 test --locked -p aunsorm-kms --no-default-features --features kms-seed-reservation seed_reservation::tests
@@ -162,6 +164,7 @@ jobs:
           cargo +1.100.1 clippy --locked -p aunsorm-kms --all-targets --no-default-features -- -D warnings
           cargo +1.100.1 clippy --locked -p aunsorm-kms --all-targets --no-default-features --features kms-mlkem-seed -- -D warnings
           cargo +1.100.1 clippy --locked -p aunsorm-kms --all-targets --no-default-features --features kms-mlkem-packet -- -D warnings
+          cargo +1.100.1 clippy --locked -p aunsorm-kms --all-targets --no-default-features --features kms-managed-pq,kms-mlkem-seed-provision -- -D warnings
 
   legacy-jwe-regressions:
     name: Legacy JWE retirement and token compatibility
