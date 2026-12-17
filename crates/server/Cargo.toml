@@ -6,6 +6,7 @@ license-file.workspace = true
 description = "OAuth-like control plane for the Aunsorm secure tooling suite"
 rust-version.workspace = true
 publish = false
+default-run = "aunsorm-server"
 
 [features]
 default = []
