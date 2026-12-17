@@ -61,7 +61,7 @@ def verify(path: Path, service: str, commit: str, image_id: str,
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
-    parser.add_argument("--service", required=True, choices=("auth", "e2ee", "id", "rng"))
+    parser.add_argument("--service", required=True, choices=("auth", "e2ee", "id", "rng", "clock"))
     parser.add_argument("--commit", required=True)
     parser.add_argument("--image-id", required=True)
     parser.add_argument("--archive-sha256")
