@@ -4,7 +4,7 @@
 // commit 4ae7cd6201c8d39c5208df91da48abc3d73e73ab.
 //! Opt-in Unix reservation bookkeeping; no cryptographic operations.
 
-use rusqlite::{params, Connection, DatabaseName, OpenFlags, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -70,7 +70,7 @@ fn open(anchor: SeedReservationAnchor<'_>) -> Outcome<Connection> {
     verify_file(&path, anchor)?;
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     let db = Connection::open_with_flags(&path, flags)?;
-    if db.is_readonly(DatabaseName::Main)? {
+    if db.is_readonly(c"main")? {
         return Err("ledger cannot be opened read-write".into());
     }
     db.busy_timeout(Duration::from_secs(5))?;
@@ -94,10 +94,12 @@ fn create(anchor: SeedReservationAnchor<'_>, id: &[u8; 16]) -> Outcome<Connectio
         .open(&path)?;
     let mut db = open(anchor)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    tx.execute_batch("CREATE TABLE authority(
+    tx.execute_batch(
+        "CREATE TABLE authority(
         singleton INTEGER PRIMARY KEY CHECK(singleton=1),
         id BLOB NOT NULL CHECK(length(id)=16)
-    ) STRICT;")?;
+    ) STRICT;",
+    )?;
     tx.execute("INSERT INTO authority VALUES(1, ?1)", [&id[..]])?;
     tx.execute_batch(TABLE)?;
     tx.commit()?;
@@ -105,22 +107,16 @@ fn create(anchor: SeedReservationAnchor<'_>, id: &[u8; 16]) -> Outcome<Connectio
 }
 
 fn identify(db: &Connection, id: &[u8; 16]) -> Outcome<()> {
-    let found: Vec<u8> =
-        db.query_row("SELECT id FROM authority WHERE singleton=1", [], |row| {
-            row.get(0)
-        })?;
+    let found: Vec<u8> = db.query_row("SELECT id FROM authority WHERE singleton=1", [], |row| {
+        row.get(0)
+    })?;
     if found.as_slice() != id {
         return Err("wrong reservation authority".into());
     }
     Ok(())
 }
 
-fn register(
-    db: &mut Connection,
-    id: &[u8; 16],
-    namespace: &[u8; 32],
-    budget: u32,
-) -> Outcome<()> {
+fn register(db: &mut Connection, id: &[u8; 16], namespace: &[u8; 32], budget: u32) -> Outcome<()> {
     if !(1..=MAX).contains(&budget) {
         return Err("invalid budget".into());
     }
