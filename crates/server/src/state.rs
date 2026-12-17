@@ -1751,6 +1751,7 @@ pub struct ServerState {
     strict: bool,
     signer: JwtSigner,
     verifier: JwtVerifier,
+    require_jwt_kid: bool,
     jwks: Jwks,
     oauth_clients: Arc<HashMap<String, OAuthClient>>,
     role_directory: RoleDirectory,
@@ -1806,6 +1807,7 @@ impl ServerState {
             ml_dsa_key,
             previous_ml_dsa_key,
             sign_with_ml_dsa,
+            require_jwt_kid,
             ledger,
             fabric: fabric_chaincode,
             fabric_gateway_url,
@@ -1853,6 +1855,11 @@ impl ServerState {
             LedgerBackend::Sqlite(path) => Arc::new(SqliteJtiStore::open(path)?),
         };
         let verifier = JwtVerifier::new(verification_keys).with_store(store);
+        let verifier = if require_jwt_kid {
+            verifier.with_required_key_id()
+        } else {
+            verifier
+        };
         let jwks = Jwks { keys: jwks_keys };
 
         let role_directory = default_role_directory(strict)?;
@@ -1893,6 +1900,7 @@ impl ServerState {
             strict,
             signer,
             verifier,
+            require_jwt_kid,
             jwks,
             oauth_clients,
             role_directory,
@@ -2029,6 +2037,15 @@ impl ServerState {
 
     pub const fn verifier(&self) -> &JwtVerifier {
         &self.verifier
+    }
+
+    pub(crate) fn stateless_verifier(&self) -> Result<JwtVerifier, aunsorm_jwt::JwtError> {
+        let verifier = JwtVerifier::from_jwks(&self.jwks)?;
+        Ok(if self.require_jwt_kid {
+            verifier.with_required_key_id()
+        } else {
+            verifier
+        })
     }
 
     pub const fn jwks(&self) -> &Jwks {

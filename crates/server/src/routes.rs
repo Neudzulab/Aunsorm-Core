@@ -2131,7 +2131,7 @@ async fn verify_token_for_audience(
                 )
             {
                 let grace_ms = resolve_reconnect_grace_ms(request.reconnect_grace_ms);
-                let stateless_verifier = match aunsorm_jwt::JwtVerifier::from_jwks(state.jwks()) {
+                let stateless_verifier = match state.stateless_verifier() {
                     Ok(verifier) => verifier,
                     Err(build_err) => {
                         return JwtVerifyResponse {
@@ -4251,7 +4251,7 @@ fn verify_without_replay(
         require_jti: false,
         ..options.clone()
     };
-    aunsorm_jwt::JwtVerifier::from_jwks(state.jwks())?.verify(token, &options)
+    state.stateless_verifier()?.verify(token, &options)
 }
 
 pub async fn introspect_token(
@@ -5803,6 +5803,16 @@ struct EndpointValidationResponse {
 
 #[cfg(test)]
 fn build_test_state() -> Arc<ServerState> {
+    let key_pair =
+        aunsorm_jwt::Ed25519KeyPair::generate("test-server").expect("key pair generation");
+    build_test_state_with_key(key_pair, false)
+}
+
+#[cfg(test)]
+fn build_test_state_with_key(
+    key_pair: aunsorm_jwt::Ed25519KeyPair,
+    require_jwt_kid: bool,
+) -> Arc<ServerState> {
     // Korunan uçları çağıran testler bu iç gizli değeri başlıkta gönderir.
     std::env::set_var(
         "AUNSORM_INTERNAL_SECRET",
@@ -5814,8 +5824,6 @@ fn build_test_state() -> Arc<ServerState> {
     use aunsorm_core::{calibration::calib_from_text, clock::SecureClockSnapshot};
 
     let listen: SocketAddr = "127.0.0.1:9443".parse().expect("socket address");
-    let key_pair =
-        aunsorm_jwt::Ed25519KeyPair::generate("test-server").expect("key pair generation");
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("time")
@@ -5851,8 +5859,46 @@ fn build_test_state() -> Arc<ServerState> {
         None, // revocation_webhook
         None, // cors
     )
-    .expect("config is valid");
+    .expect("config is valid")
+    .with_required_jwt_key_id(require_jwt_kid);
     Arc::new(ServerState::try_new(config).expect("state is constructed"))
+}
+
+#[test]
+fn jwt_key_id_policy_matches_replay_and_stateless_paths() {
+    use ed25519_dalek::Signer as _;
+
+    let key = aunsorm_jwt::Ed25519KeyPair::generate("test-server").expect("key");
+    let sign = |header: &[u8]| {
+        let input = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(header),
+            URL_SAFE_NO_PAD.encode(b"{}")
+        );
+        let signature = key.signing_key().sign(input.as_bytes()).to_bytes();
+        format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature))
+    };
+    let missing = sign(br#"{"alg":"EdDSA","typ":"JWT"}"#);
+    let known = sign(br#"{"alg":"EdDSA","typ":"JWT","kid":"test-server"}"#);
+    let options = VerificationOptions {
+        require_jti: false,
+        ..VerificationOptions::default()
+    };
+    for required in [false, true] {
+        let state = build_test_state_with_key(key.clone(), required);
+        let stateless = state.stateless_verifier().expect("stateless verifier");
+        for verifier in [state.verifier(), &stateless] {
+            if required {
+                assert!(matches!(
+                    verifier.verify(&missing, &options),
+                    Err(JwtError::MissingKeyId)
+                ));
+            } else {
+                assert!(verifier.verify(&missing, &options).is_ok());
+            }
+            assert!(verifier.verify(&known, &options).is_ok());
+        }
+    }
 }
 
 #[cfg(test)]
