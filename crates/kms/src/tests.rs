@@ -1000,22 +1000,6 @@ fn protected_mlkem_seed_local_backend() {
         assert!(&shared[..] == capsule.shared_secret());
         #[cfg(feature = "kms-mlkem-packet")]
         exercise_protected_packet(&client, &record, &expected, &recipient);
-        #[cfg(feature = "kms-managed-pq")]
-        if algorithm == SeedAlgorithm::MlKem768 {
-            let managed_seed = MlKemSeedContext {
-                generation: 7,
-                ..expected
-            };
-            let managed_record = seal_seed_fixture(
-                &key,
-                &managed_seed,
-                &public,
-                suite,
-                &wrapping_key[..],
-                &mut native,
-            );
-            exercise_managed_packet(&client, &managed_record, &managed_seed, &public);
-        }
         for index in 0..record.len() {
             let mut altered = record;
             altered[index] ^= 1;
@@ -1411,6 +1395,33 @@ fn checkpointed_local_restore_checks_independent_authority_and_generation() {
 }
 
 #[cfg(feature = "kms-managed-pq")]
+#[test]
+fn managed_pq_packet_accepts_case_grant_and_preserves_historical_reads() {
+    use aunsorm_pqc::experimental_mlkem::NativeRngBridge;
+    use rand_core::RngCore;
+    use zeroize::Zeroizing;
+
+    use crate::{MlKemSeedContext, SeedAlgorithm, SeedKey};
+
+    let mut rng = NativeRngBridge::try_new().unwrap();
+    let mut native = crate::AunsormNativeRng::try_new().unwrap();
+    let mut wrapping_key = Zeroizing::new([0_u8; 32]);
+    native.try_fill_bytes(&mut wrapping_key[..]).unwrap();
+    let (_file, client) = local_seed_store_fixture("mlkem-seed-wrap", &wrapping_key[..], true);
+    let seed = MlKemSeedContext {
+        tenant_id: [1; 16],
+        recipient_id: [2; 16],
+        wrapping_key_id: [3; 16],
+        generation: 7,
+        algorithm: SeedAlgorithm::MlKem768,
+    };
+    let key = SeedKey::generate(seed.algorithm, &mut rng).unwrap();
+    let public = key.public_key();
+    let record = seal_seed_fixture(&key, &seed, &public, 1, &wrapping_key[..], &mut native);
+    exercise_managed_packet(&client, &record, &seed, &public);
+}
+
+#[cfg(feature = "kms-managed-pq")]
 fn exercise_managed_packet(
     client: &KmsClient,
     seed_record: &[u8; 92],
@@ -1466,26 +1477,7 @@ fn exercise_managed_packet(
         strict: true,
     };
     let packet = seal_managed_packet(client, &scope, &grant, &write).unwrap();
-    let epoch = ManagedWriteGrant {
-        compact_jws: fixture["epoch_jws"].as_str().unwrap(),
-        now: 0,
-        ..grant
-    };
-    assert!(seal_managed_packet(client, &scope, &epoch, &write).is_ok());
-    let signed_array_cases = fixture["signed_array_cases"].as_array().unwrap();
-    assert_eq!(signed_array_cases.len(), 4);
-    for malformed in signed_array_cases {
-        let malformed = ManagedWriteGrant {
-            compact_jws: malformed.as_str().unwrap(),
-            ..grant
-        };
-        assert!(seal_managed_packet(client, &scope, &malformed, &write).is_err());
-    }
-    let expired = ManagedWriteGrant {
-        now: grant.now + 86_400,
-        ..grant
-    };
-    assert!(seal_managed_packet(client, &scope, &expired, &write).is_err());
+    assert_managed_grant_bounds(client, &scope, &grant, &write, &fixture);
 
     let read = DecryptParams {
         password: write.password,
@@ -1537,4 +1529,36 @@ fn exercise_managed_packet(
         ..grant
     };
     assert!(seal_managed_packet(client, &scope, &wrong_signature_key, &write).is_err());
+}
+
+#[cfg(feature = "kms-managed-pq")]
+fn assert_managed_grant_bounds(
+    client: &KmsClient,
+    scope: &crate::managed_packet::ManagedPacketScope<'_>,
+    grant: &crate::managed_packet::ManagedWriteGrant<'_>,
+    write: &aunsorm_packet::EncryptParams<'_>,
+    fixture: &serde_json::Value,
+) {
+    use crate::managed_packet::{seal_managed_packet, ManagedWriteGrant};
+
+    let epoch = ManagedWriteGrant {
+        compact_jws: fixture["epoch_jws"].as_str().unwrap(),
+        now: 0,
+        ..*grant
+    };
+    assert!(seal_managed_packet(client, scope, &epoch, write).is_ok());
+    let signed_array_cases = fixture["signed_array_cases"].as_array().unwrap();
+    assert_eq!(signed_array_cases.len(), 4);
+    for malformed in signed_array_cases {
+        let malformed = ManagedWriteGrant {
+            compact_jws: malformed.as_str().unwrap(),
+            ..*grant
+        };
+        assert!(seal_managed_packet(client, scope, &malformed, write).is_err());
+    }
+    let expired = ManagedWriteGrant {
+        now: grant.now + 86_400,
+        ..*grant
+    };
+    assert!(seal_managed_packet(client, scope, &expired, write).is_err());
 }
