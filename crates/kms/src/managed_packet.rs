@@ -78,6 +78,35 @@ pub struct ManagedWriteGrant<'a> {
     pub now: u64,
 }
 
+fn valid_issuer(origin: &str) -> bool {
+    let Some(origin) = origin.strip_prefix("https://") else {
+        return false;
+    };
+    let host = if let Some((host, port)) = origin.split_once(':') {
+        if port.starts_with('0')
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || !matches!(port.parse::<u16>(), Ok(p) if p != 0 && p != 443)
+        {
+            return false;
+        }
+        host
+    } else {
+        origin
+    };
+    let Some((_, last)) = host.rsplit_once('.') else {
+        return false;
+    };
+    host.len() <= 253
+        && last.bytes().any(|b| b.is_ascii_lowercase())
+        && host.split('.').all(|label| {
+            let alnum = |b: u8| b.is_ascii_digit() || b.is_ascii_lowercase();
+            (1..=63).contains(&label.len())
+                && label.bytes().next().is_some_and(alnum)
+                && label.bytes().last().is_some_and(alnum)
+                && label.bytes().all(|b| alnum(b) || b == b'-')
+        })
+}
+
 fn invalid_grant() -> KmsError {
     KmsError::Approval("managed PQ write grant rejected".into())
 }
@@ -89,7 +118,7 @@ fn invalid_scope() -> KmsError {
 impl ManagedWriteGrant<'_> {
     fn verify(&self, scope: &ManagedPacketScope<'_>) -> Result<()> {
         let jws = self.compact_jws;
-        if jws.len() > 4096 || self.issuer.is_empty() || self.kid.is_empty() {
+        if jws.len() > 4096 || !valid_issuer(self.issuer) || self.kid.is_empty() {
             return Err(invalid_grant());
         }
         let (signed, signature) = jws.rsplit_once('.').ok_or_else(invalid_grant)?;
@@ -103,11 +132,15 @@ impl ManagedWriteGrant<'_> {
             .map_err(|_| invalid_grant())?;
         let (header, claims) = signed.split_once('.').ok_or_else(invalid_grant)?;
         let header: GrantHeader = serde_json::from_slice(
-            &URL_SAFE_NO_PAD.decode(header).map_err(|_| invalid_grant())?,
+            &URL_SAFE_NO_PAD
+                .decode(header)
+                .map_err(|_| invalid_grant())?,
         )
         .map_err(|_| invalid_grant())?;
         let claims: GrantClaims = serde_json::from_slice(
-            &URL_SAFE_NO_PAD.decode(claims).map_err(|_| invalid_grant())?,
+            &URL_SAFE_NO_PAD
+                .decode(claims)
+                .map_err(|_| invalid_grant())?,
         )
         .map_err(|_| invalid_grant())?;
         if header.alg != "EdDSA"
