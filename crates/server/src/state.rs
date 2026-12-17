@@ -1822,13 +1822,24 @@ impl ServerState {
         let public_jwk = public.to_jwk();
         let mut verification_keys = vec![VerificationKey::Ed25519(public.clone())];
         let mut jwks_keys = vec![public_jwk.clone()];
+        let mut transparency_keys = vec![(
+            key_pair.kid().to_owned(),
+            public.verifying_key().as_bytes().to_vec(),
+            public_jwk,
+        )];
         if let Some(ml_dsa) = &ml_dsa_key {
-            verification_keys.push(VerificationKey::MlDsa65(ml_dsa.public_key()));
+            let ml_public = ml_dsa.public_key();
+            transparency_keys.push((
+                ml_dsa.kid().to_owned(),
+                ml_public.to_bytes(),
+                ml_dsa.to_jwk(),
+            ));
+            verification_keys.push(VerificationKey::MlDsa65(ml_public));
             jwks_keys.push(ml_dsa.to_jwk());
         }
         let signer = match ml_dsa_key {
             Some(ml_dsa) if sign_with_ml_dsa => JwtSigner::new_ml_dsa_65(ml_dsa),
-            _ => JwtSigner::new(key_pair.clone()),
+            _ => JwtSigner::new(key_pair),
         };
         let store: Arc<dyn JtiStore> = match &ledger {
             LedgerBackend::Memory => Arc::new(InMemoryJtiStore::default()),
@@ -1854,12 +1865,8 @@ impl ServerState {
             clock_refresh,
         )?;
 
-        let (ledger, transparency_tree, transparency_ledger) = Self::build_transparency_components(
-            ledger,
-            key_pair.kid(),
-            public.verifying_key().as_bytes(),
-            public_jwk,
-        )?;
+        let (ledger, transparency_tree, transparency_ledger) =
+            Self::build_transparency_components(ledger, transparency_keys)?;
         let refresh_tokens = RefreshTokenStore::new(refresh_backend)?;
 
         let mdm = default_mdm_directory()?;
@@ -1959,27 +1966,29 @@ impl ServerState {
         })
     }
 
+    /// Records every published JWT key (Ed25519 first, then the optional
+    /// ML-DSA-65 key) in the key transparency log and the ledger, so the key
+    /// that actually signs tokens is always auditable.
     fn build_transparency_components(
         ledger: LedgerBackend,
-        key_id: &str,
-        public_key_bytes: &[u8],
-        public_jwk: Jwk,
+        keys: Vec<(String, Vec<u8>, Jwk)>,
     ) -> Result<(TokenLedger, KeyTransparencyLog, TransparencyLedger), ServerError> {
         let transparency_backend = ledger.clone();
         let token_ledger = TokenLedger::new(ledger)?;
         let mut transparency_tree = KeyTransparencyLog::new("aunsorm-server");
         let timestamp = unix_timestamp(SystemTime::now())?;
-        let publish = CoreTransparencyEvent::publish(
-            key_id.to_owned(),
-            public_key_bytes,
-            timestamp,
-            Some("initial-jwks".to_string()),
-        );
-        transparency_tree.append(publish)?;
-        let transparency_ledger = TransparencyLedger::new(
-            transparency_backend,
-            vec![LedgerTransparencyEvent::key_published(public_jwk)],
-        )?;
+        let mut ledger_events = Vec::with_capacity(keys.len());
+        for (key_id, public_key_bytes, public_jwk) in keys {
+            let publish = CoreTransparencyEvent::publish(
+                key_id,
+                &public_key_bytes,
+                timestamp,
+                Some("initial-jwks".to_string()),
+            );
+            transparency_tree.append(publish)?;
+            ledger_events.push(LedgerTransparencyEvent::key_published(public_jwk));
+        }
+        let transparency_ledger = TransparencyLedger::new(transparency_backend, ledger_events)?;
         Ok((token_ledger, transparency_tree, transparency_ledger))
     }
 

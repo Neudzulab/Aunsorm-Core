@@ -15,8 +15,8 @@ for existing changes and attributions.
 - `aunsorm-server`: optional ML-DSA-65 JWT key. `AUNSORM_JWT_MLDSA_SEED_B64`
   (32 bytes, base64) publishes it in `/.well-known/jwks.json` and lets
   `/security/jwt-verify` and the other verifiers accept it;
-  `AUNSORM_JWT_SIGNING_ALG=ML-DSA-65` signs new tokens with it (strict mode
-  requires the seed); `AUNSORM_JWT_MLDSA_KID` names it (default
+  `AUNSORM_JWT_SIGNING_ALG=ML-DSA-65` signs new tokens with it (always
+  requires the seed, which every Aunsorm service must share); `AUNSORM_JWT_MLDSA_KID` names it (default
   `<kid>-mldsa65`). Without these variables nothing changes.
 
 ### Changed

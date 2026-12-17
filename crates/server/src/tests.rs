@@ -4370,6 +4370,26 @@ async fn ml_dsa_key_is_published_but_eddsa_signing_stays_default() {
 }
 
 #[tokio::test]
+async fn ml_dsa_key_is_recorded_in_the_transparency_log() {
+    let key = aunsorm_jwt::MlDsa65KeyPair::from_seed("test-mldsa65", [9_u8; 32]);
+    let config = test_config(false, None, None)
+        .with_ml_dsa(key, true)
+        .expect("ml-dsa config");
+    let state = Arc::new(ServerState::try_new(config).expect("state"));
+    let tree = state.transparency_tree_snapshot().await;
+    let logged: Vec<&str> = tree
+        .records
+        .iter()
+        .map(|record| record.event.key_id.as_str())
+        .collect();
+    assert_eq!(logged, vec!["test", "test-mldsa65"]);
+    let ledger = serde_json::to_value(state.transparency_ledger_snapshot().await.expect("ledger"))
+        .expect("ledger json")
+        .to_string();
+    assert!(ledger.contains("test-mldsa65") && ledger.contains("AKP"));
+}
+
+#[tokio::test]
 async fn ml_dsa_signing_issues_and_verifies_post_quantum_tokens() {
     let key = aunsorm_jwt::MlDsa65KeyPair::from_seed("test-mldsa65", [9_u8; 32]);
     let config = test_config(false, None, None)

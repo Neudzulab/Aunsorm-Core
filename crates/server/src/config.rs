@@ -795,7 +795,6 @@ impl ServerConfig {
             env::var("AUNSORM_JWT_SIGNING_ALG"),
             env::var("AUNSORM_JWT_MLDSA_SEED_B64"),
             env::var("AUNSORM_JWT_MLDSA_KID").ok(),
-            strict,
         )? {
             Some((key, sign_with_ml_dsa)) => config.with_ml_dsa(key, sign_with_ml_dsa),
             None => Ok(config),
@@ -1012,8 +1011,8 @@ fn jwt_key_pair(
 /// - `AUNSORM_JWT_MLDSA_SEED_B64` (32 bytes, base64): the key, published in the
 ///   JWKS and accepted by the verifier. Tokens are still signed with Ed25519.
 /// - `AUNSORM_JWT_SIGNING_ALG=ML-DSA-65`: new tokens are signed with ML-DSA-65.
-///   Without a seed this is refused in strict mode; otherwise an ephemeral key
-///   is generated (development only: tokens die with the process).
+///   Always requires the seed, strict or not: the services verify each other's
+///   tokens, so an ephemeral per-process key would break them.
 /// - `AUNSORM_JWT_MLDSA_KID`: key id (default `<Ed25519 kid>-mldsa65`).
 ///
 /// Returns `None` when neither a seed nor ML-DSA signing is configured.
@@ -1022,7 +1021,6 @@ fn jwt_ml_dsa_settings(
     signing_alg: Result<String, env::VarError>,
     seed_b64: Result<String, env::VarError>,
     kid: Option<String>,
-    strict: bool,
 ) -> Result<Option<(MlDsa65KeyPair, bool)>, ServerError> {
     let sign_with_ml_dsa = match signing_alg {
         Err(env::VarError::NotPresent) => false,
@@ -1059,13 +1057,13 @@ fn jwt_ml_dsa_settings(
             seed.copy_from_slice(&decoded);
             Some(MlDsa65KeyPair::from_seed(kid, *seed))
         }
-        Err(env::VarError::NotPresent) if sign_with_ml_dsa && strict => {
+        // Never an ephemeral ML-DSA key: the auth, e2ee, id and rng services
+        // verify each other's tokens, so every process must load the same seed.
+        Err(env::VarError::NotPresent) if sign_with_ml_dsa => {
             return Err(ServerError::Configuration(
-                "Strict kipte ML-DSA-65 imzası için AUNSORM_JWT_MLDSA_SEED_B64 zorunludur"
-                    .to_string(),
+                "ML-DSA-65 imzası için AUNSORM_JWT_MLDSA_SEED_B64 zorunludur".to_string(),
             ))
         }
-        Err(env::VarError::NotPresent) if sign_with_ml_dsa => Some(MlDsa65KeyPair::generate(kid)?),
         Err(env::VarError::NotPresent) => None,
         Err(env::VarError::NotUnicode(_)) => {
             return Err(ServerError::Configuration(
@@ -1110,7 +1108,6 @@ mod tests {
             Err(env::VarError::NotPresent),
             Err(env::VarError::NotPresent),
             None,
-            true,
         )
         .expect("settings");
         assert!(none.is_none());
@@ -1120,7 +1117,6 @@ mod tests {
             Err(env::VarError::NotPresent),
             Ok(STANDARD.encode([5_u8; 32])),
             None,
-            true,
         )
         .expect("settings")
         .expect("key");
@@ -1132,31 +1128,39 @@ mod tests {
     }
 
     #[test]
-    fn ml_dsa_signing_requires_seed_in_strict_and_rejects_bad_values() {
-        assert!(jwt_ml_dsa_settings(
+    fn ml_dsa_signing_always_requires_seed_and_rejects_bad_values() {
+        assert!(
+            jwt_ml_dsa_settings(
+                "ed",
+                Ok("ML-DSA-65".into()),
+                Err(env::VarError::NotPresent),
+                Some("pq".into()),
+            )
+            .is_err(),
+            "no ephemeral ML-DSA key: services must share one seed"
+        );
+        let (key, sign) = jwt_ml_dsa_settings(
             "ed",
-            Ok("ML-DSA-65".into()),
-            Err(env::VarError::NotPresent),
-            None,
-            true
-        )
-        .is_err());
-        let (_, sign) = jwt_ml_dsa_settings(
-            "ed",
-            Ok("ML-DSA-65".into()),
-            Err(env::VarError::NotPresent),
+            Ok(" ML-DSA-65 ".into()),
+            Ok(STANDARD.encode([2_u8; 32])),
             Some("pq".into()),
-            false,
         )
         .expect("settings")
-        .expect("ephemeral key");
+        .expect("key");
         assert!(sign);
+        assert_eq!(key.kid(), "pq");
         assert!(jwt_ml_dsa_settings(
             "ed",
             Ok("RS256".into()),
             Err(env::VarError::NotPresent),
             None,
-            false
+        )
+        .is_err());
+        assert!(jwt_ml_dsa_settings(
+            "ed",
+            Ok("ml-dsa-65".into()),
+            Ok(STANDARD.encode([2_u8; 32])),
+            None,
         )
         .is_err());
         assert!(jwt_ml_dsa_settings(
@@ -1164,7 +1168,6 @@ mod tests {
             Err(env::VarError::NotPresent),
             Ok(STANDARD.encode([1_u8; 16])),
             None,
-            false
         )
         .is_err());
     }
