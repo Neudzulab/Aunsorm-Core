@@ -189,6 +189,7 @@ pub struct ServerConfig {
     pub(crate) previous_ml_dsa_key: Option<MlDsa65PublicKey>,
     /// Sign new tokens with `ml_dsa_key` (`AUNSORM_JWT_SIGNING_ALG=ML-DSA-65`) instead of Ed25519.
     pub(crate) sign_with_ml_dsa: bool,
+    pub(crate) require_jwt_kid: bool,
     pub(crate) ledger: LedgerBackend,
     pub(crate) fabric: Option<FabricChaincodeConfig>,
     pub(crate) fabric_gateway_url: Option<Url>,
@@ -825,6 +826,8 @@ impl ServerConfig {
             revocation_webhook,
             cors,
         )?;
+        let config = config
+            .with_required_jwt_key_id(jwt_key_id_policy(env::var("AUNSORM_JWT_REQUIRE_KID"))?);
         let config = match jwt_ml_dsa_settings(
             &ed_kid,
             env::var("AUNSORM_JWT_SIGNING_ALG"),
@@ -948,6 +951,7 @@ impl ServerConfig {
             ml_dsa_key: None,
             previous_ml_dsa_key: None,
             sign_with_ml_dsa: false,
+            require_jwt_kid: false,
             ledger,
             fabric,
             fabric_gateway_url,
@@ -958,6 +962,14 @@ impl ServerConfig {
             revocation_webhook,
             cors,
         })
+    }
+
+    /// Require an explicit key ID on inbound tokens verified with server-owned keys.
+    /// Disabled by default for compatibility with legacy tokens.
+    #[must_use]
+    pub const fn with_required_jwt_key_id(mut self, required: bool) -> Self {
+        self.require_jwt_kid = required;
+        self
     }
 
     /// Adds an ML-DSA-65 JWT key. It is published in the JWKS and accepted by
@@ -1064,6 +1076,17 @@ fn jwt_key_pair(
         }
     };
     Ok(key_pair)
+}
+
+fn jwt_key_id_policy(value: Result<String, env::VarError>) -> Result<bool, ServerError> {
+    match value {
+        Err(env::VarError::NotPresent) => Ok(false),
+        Ok(value) if value == "false" => Ok(false),
+        Ok(value) if value == "true" => Ok(true),
+        _ => Err(ServerError::Configuration(
+            "AUNSORM_JWT_REQUIRE_KID must be true or false".into(),
+        )),
+    }
 }
 
 /// Reads the optional ML-DSA-65 JWT key (Aunsorm PQ plan, Evre 2).
@@ -1178,6 +1201,14 @@ fn previous_ml_dsa_settings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jwt_key_id_policy_defaults_off_and_rejects_invalid_values() {
+        assert!(!jwt_key_id_policy(Err(env::VarError::NotPresent)).expect("absent"));
+        assert!(!jwt_key_id_policy(Ok("false".into())).expect("false"));
+        assert!(jwt_key_id_policy(Ok("true".into())).expect("true"));
+        assert!(jwt_key_id_policy(Ok("other".into())).is_err());
+    }
 
     #[test]
     fn previous_ml_dsa_settings_accept_only_a_complete_public_key() {

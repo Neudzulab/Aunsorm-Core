@@ -103,3 +103,7 @@ canlı kayıtlar atılmaz ve yeni grace kaydı oluşturulmaz: ilk normal doğrul
 başarılı kalabilir, sonraki replay ise grace kullanamaz. Bu sınır HTTP istek
 kotası değildir. Çok worker'lı dağıtımda tracker paylaşılmaz; üretim yükü ve
 retry kullanılabilirliği ayrıca ölçülmelidir.
+
+### JWT anahtar kimliği
+
+`AUNSORM_JWT_REQUIRE_KID=true`, sunucunun kendi anahtarlarıyla doğruladığı JWT'lerde imzalı başlıkta açık bir `kid` ister. `false` ve ayarlanmamış durum mevcut uyumluluk davranışını korur. JWT doğrulama, yeniden bağlanma kontrolü, sorgulama ve iptal yollarında aynı seçim kuralı uygulanır. Bu ayar imza algoritmalarını veya yayınlanan anahtarları değiştirmez; açmadan önce eski jeton üreticilerini kontrol edin.
