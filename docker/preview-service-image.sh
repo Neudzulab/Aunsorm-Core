@@ -13,6 +13,7 @@ case "$service" in
   e2ee) port=50021 ;;
   id) port=50016 ;;
   rng) port=50019 ;;
+  clock) port=50117 ;;
   *) echo 'Unsupported preview service' >&2; exit 2 ;;
 esac
 output=$2
@@ -37,25 +38,31 @@ fi
 
 config=$(mktemp)
 context=
+fixture=
 cid=
 cleanup() {
   if [ -n "$cid" ]; then
     docker stop --time 10 "$cid" >/dev/null 2>&1 || true
   fi
   rm -f -- "$config"
+  if [ -n "$fixture" ]; then
+    rm -rf -- "$fixture"
+  fi
   if [ -n "$context" ]; then
     rm -rf -- "$context"
   fi
 }
 trap cleanup EXIT
-clock=$(git show HEAD:.env.example | grep '^AUNSORM_CLOCK_ATTESTATION=')
-seed=$(openssl rand -base64 32)
-fingerprint=$(openssl rand -hex 32)
-internal=$(openssl rand -hex 32)
-printf '%s\n' 'AUNSORM_STRICT=0' 'AUNSORM_ISSUER=https://preview.invalid' \
-  'AUNSORM_AUDIENCE=aunsorm-preview' 'AUNSORM_JWT_KID=preview-only' \
-  "AUNSORM_JWT_SEED_B64=$seed" "AUNSORM_CALIBRATION_FINGERPRINT=$fingerprint" \
-  "AUNSORM_INTERNAL_SECRET=$internal" "$clock" > "$config"
+if [ "$service" != clock ]; then
+  clock=$(git show HEAD:.env.example | grep '^AUNSORM_CLOCK_ATTESTATION=')
+  seed=$(openssl rand -base64 32)
+  fingerprint=$(openssl rand -hex 32)
+  internal=$(openssl rand -hex 32)
+  printf '%s\n' 'AUNSORM_STRICT=0' 'AUNSORM_ISSUER=https://preview.invalid' \
+    'AUNSORM_AUDIENCE=aunsorm-preview' 'AUNSORM_JWT_KID=preview-only' \
+    "AUNSORM_JWT_SEED_B64=$seed" "AUNSORM_CALIBRATION_FINGERPRINT=$fingerprint" \
+    "AUNSORM_INTERNAL_SECRET=$internal" "$clock" > "$config"
+fi
 
 image="aunsorm-$service-preview:$commit"
 if [ "${AUNSORM_PREVIEW_PINNED_MIRROR:-0}" = "1" ]; then
@@ -72,7 +79,36 @@ else
 fi
 test "$(docker image inspect --format '{{.Os}}/{{.Architecture}} {{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")" = \
   "linux/amd64 $commit"
-cid=$(docker run --detach --rm --pull=never --network none --env-file "$config" "$image")
+if [ "$service" = clock ]; then
+  # Ephemeral synthetic fixture for isolated CI; not authority provisioning.
+  fixture=$(mktemp -d)
+  chmod 0755 "$fixture"
+  openssl rand -out "$fixture/key" 32
+  python3 - "$fixture" <<'PY'
+import json
+import sys
+import time
+from pathlib import Path
+
+now = time.time_ns() // 1_000_000
+Path(sys.argv[1], "evidence.json").write_text(json.dumps({
+    "observed_unix_ms": now,
+    "sample_unix_ms": now,
+    "stratum": 2,
+    "round_trip_ms": 8,
+    "root_distance_ms": 4,
+    "estimated_offset_ms": 1,
+}), encoding="utf-8")
+PY
+  chmod 0444 "$fixture/key" "$fixture/evidence.json"
+  cid=$(docker run --detach --rm --pull=never --network none \
+    --mount "type=bind,src=$fixture,dst=/fixture,readonly" \
+    -e AUNSORM_CLOCK_AUTHORITY_ID=preview-fixture \
+    -e AUNSORM_CLOCK_SIGNING_KEY_FILE=/fixture/key \
+    -e AUNSORM_CLOCK_EVIDENCE_FILE=/fixture/evidence.json "$image")
+else
+  cid=$(docker run --detach --rm --pull=never --network none --env-file "$config" "$image")
+fi
 ready=false
 for _ in {1..40}; do
   if docker exec "$cid" curl --fail --silent --max-time 2 \

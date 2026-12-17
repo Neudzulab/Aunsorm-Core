@@ -20,6 +20,9 @@ on:
       - 'docker/Dockerfile.e2ee'
       - 'docker/Dockerfile.id'
       - 'docker/Dockerfile.rng'
+      - 'docker/Dockerfile.clock'
+      - 'scripts/clock-timesyncd-evidence.py'
+      - 'scripts/test_clock_timesyncd_evidence.py'
   push:
     branches: [main]
     paths:
@@ -39,6 +42,9 @@ on:
       - 'docker/Dockerfile.e2ee'
       - 'docker/Dockerfile.id'
       - 'docker/Dockerfile.rng'
+      - 'docker/Dockerfile.clock'
+      - 'scripts/clock-timesyncd-evidence.py'
+      - 'scripts/test_clock_timesyncd_evidence.py'
   workflow_dispatch:
 
 permissions:
@@ -52,7 +58,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        service: [auth, e2ee, id, rng]
+        service: [auth, e2ee, id, rng, clock]
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -62,6 +68,9 @@ jobs:
         run: |
           python3 -m unittest discover -s docker -p test_verify_service_preview_bundle.py -v
           python3 -m unittest discover -s docker -p test_pin_preview_build_inputs.py -v
+      - name: Test host clock evidence collector
+        if: matrix.service == 'clock'
+        run: python3 scripts/test_clock_timesyncd_evidence.py
       - name: Build, start on a disabled network, and export
         env:
           SERVICE: ${{ matrix.service }}

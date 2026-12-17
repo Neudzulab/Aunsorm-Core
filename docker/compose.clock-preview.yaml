@@ -1,0 +1,29 @@
+# Standalone operator preview. No host port or production route is created.
+services:
+  clock:
+    image: ${AUNSORM_CLOCK_IMAGE:?pin the verified clock image}
+    environment:
+      AUNSORM_CLOCK_AUTHORITY_ID: ${AUNSORM_CLOCK_AUTHORITY_ID:?authority identity required}
+      AUNSORM_CLOCK_SIGNING_KEY_FILE: /run/clock-key
+      AUNSORM_CLOCK_EVIDENCE_FILE: /clock-evidence/evidence.json
+    volumes:
+      - type: bind
+        source: ${AUNSORM_CLOCK_KEY_PATH:?dedicated clock key file required}
+        target: /run/clock-key
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /run/aunsorm-clock
+        target: /clock-evidence
+        read_only: true
+        bind:
+          create_host_path: false
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    networks: [clock-preview]
+
+networks:
+  clock-preview:
+    internal: true

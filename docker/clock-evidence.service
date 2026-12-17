@@ -1,0 +1,15 @@
+[Unit]
+Description=Collect Aunsorm local clock evidence
+After=systemd-timesyncd.service
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+RuntimeDirectory=aunsorm-clock
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+ExecStart=/usr/bin/python3 /usr/local/lib/aunsorm/clock-timesyncd-evidence.py --output /run/aunsorm-clock/evidence.json
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
