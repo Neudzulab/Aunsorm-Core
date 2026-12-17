@@ -49,6 +49,12 @@ struct GrantClaims {
     iat: u64,
     nbf: u64,
     exp: u64,
+    extras: GrantExtras,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct GrantExtras {
     license_version: u8,
     operation: String,
     license_id: String,
@@ -154,18 +160,19 @@ impl ManagedWriteGrant<'_> {
                 .jti
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            || claims.iat > claims.nbf
+            || claims.iat == 0
+            || claims.iat != claims.nbf
             || claims.nbf > self.now
             || self.now >= claims.exp
             || claims.exp > MAX_JSON_INTEGER
-            || claims.exp.saturating_sub(claims.iat) > 86_400
-            || claims.license_version != 2
-            || claims.operation != "managed-pq:write"
-            || claims.license_id != scope.license_id
-            || claims.profile != PROFILE
-            || claims.calibration_sha256 != hex::encode(scope.calibration_sha256)
-            || claims.rotation.generation != scope.seed.generation
-            || claims.rotation.key_ref != scope.key_ref
+            || claims.iat.checked_add(86_400) != Some(claims.exp)
+            || claims.extras.license_version != 2
+            || claims.extras.operation != "managed-pq:write"
+            || claims.extras.license_id != scope.license_id
+            || claims.extras.profile != PROFILE
+            || claims.extras.calibration_sha256 != hex::encode(scope.calibration_sha256)
+            || claims.extras.rotation.generation != scope.seed.generation
+            || claims.extras.rotation.key_ref != scope.key_ref
         {
             return Err(invalid_grant());
         }
