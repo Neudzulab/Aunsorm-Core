@@ -14,6 +14,7 @@ use aunsorm_core::clock::SecureClockSnapshot;
 use aunsorm_jwt::{Ed25519KeyPair, MlDsa65KeyPair, MlDsa65PublicKey};
 use url::Url;
 
+use crate::clock_refresh::ClockSigningAuthority;
 use crate::error::ServerError;
 
 /// JTI defterinin arka ucunu temsil eder.
@@ -204,6 +205,7 @@ pub struct ServerConfig {
 pub struct ClockRefreshConfig {
     pub(crate) url: String,
     pub(crate) interval: Duration,
+    signing_authority: Option<ClockSigningAuthority>,
 }
 
 impl ClockRefreshConfig {
@@ -212,7 +214,20 @@ impl ClockRefreshConfig {
         Self {
             url: url.into(),
             interval,
+            signing_authority: None,
         }
+    }
+
+    /// Configures the independently provisioned clock authority.
+    #[must_use]
+    pub fn with_signing_authority(mut self, authority: ClockSigningAuthority) -> Self {
+        self.signing_authority = Some(authority);
+        self
+    }
+
+    #[must_use]
+    pub(crate) const fn signing_authority(&self) -> Option<&ClockSigningAuthority> {
+        self.signing_authority.as_ref()
     }
 
     #[must_use]
@@ -613,10 +628,22 @@ impl ServerConfig {
                     }
                 }
 
-                Some(ClockRefreshConfig::new(
-                    trimmed.to_string(),
-                    Duration::from_secs(interval_secs),
-                ))
+                let authority_id = env::var("AUNSORM_CLOCK_AUTHORITY_ID").map_err(|_| {
+                    ServerError::Configuration(
+                        "AUNSORM_CLOCK_AUTHORITY_ID is required for clock refresh".to_string(),
+                    )
+                })?;
+                let public_key = env::var("AUNSORM_CLOCK_AUTHORITY_PUBKEY_B64URL").map_err(|_| {
+                    ServerError::Configuration(
+                        "AUNSORM_CLOCK_AUTHORITY_PUBKEY_B64URL is required for clock refresh"
+                            .to_string(),
+                    )
+                })?;
+                let authority = ClockSigningAuthority::new(authority_id, public_key.trim())?;
+                Some(
+                    ClockRefreshConfig::new(trimmed.to_string(), Duration::from_secs(interval_secs))
+                        .with_signing_authority(authority),
+                )
             }
             Err(env::VarError::NotPresent) => {
                 if strict_clock {
