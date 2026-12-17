@@ -4,11 +4,14 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use axum::http::{HeaderName, HeaderValue, Method};
-use base64::{engine::general_purpose::STANDARD, Engine as _};
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine as _,
+};
 use zeroize::Zeroizing;
 
 use aunsorm_core::clock::SecureClockSnapshot;
-use aunsorm_jwt::{Ed25519KeyPair, MlDsa65KeyPair};
+use aunsorm_jwt::{Ed25519KeyPair, MlDsa65KeyPair, MlDsa65PublicKey};
 use url::Url;
 
 use crate::error::ServerError;
@@ -182,6 +185,7 @@ pub struct ServerConfig {
     pub(crate) key_pair: Ed25519KeyPair,
     /// Optional ML-DSA-65 JWT key: published in the JWKS and accepted by the verifier.
     pub(crate) ml_dsa_key: Option<MlDsa65KeyPair>,
+    pub(crate) previous_ml_dsa_key: Option<MlDsa65PublicKey>,
     /// Sign new tokens with `ml_dsa_key` (`AUNSORM_JWT_SIGNING_ALG=ML-DSA-65`) instead of Ed25519.
     pub(crate) sign_with_ml_dsa: bool,
     pub(crate) ledger: LedgerBackend,
@@ -790,13 +794,20 @@ impl ServerConfig {
             revocation_webhook,
             cors,
         )?;
-        match jwt_ml_dsa_settings(
+        let config = match jwt_ml_dsa_settings(
             &ed_kid,
             env::var("AUNSORM_JWT_SIGNING_ALG"),
             env::var("AUNSORM_JWT_MLDSA_SEED_B64"),
             env::var("AUNSORM_JWT_MLDSA_KID").ok(),
         )? {
             Some((key, sign_with_ml_dsa)) => config.with_ml_dsa(key, sign_with_ml_dsa),
+            None => Ok(config),
+        }?;
+        match previous_ml_dsa_settings(
+            env::var("AUNSORM_JWT_MLDSA_PREVIOUS_KID"),
+            env::var("AUNSORM_JWT_MLDSA_PREVIOUS_PUBLIC_B64URL"),
+        )? {
+            Some(key) => config.with_previous_ml_dsa(key),
             None => Ok(config),
         }
     }
@@ -904,6 +915,7 @@ impl ServerConfig {
             strict,
             key_pair,
             ml_dsa_key: None,
+            previous_ml_dsa_key: None,
             sign_with_ml_dsa: false,
             ledger,
             fabric,
@@ -933,8 +945,25 @@ impl ServerConfig {
                 "AUNSORM_JWT_MLDSA_KID Ed25519 kid ile aynı olamaz".to_string(),
             ));
         }
+        if let Some(previous) = &self.previous_ml_dsa_key {
+            validate_previous_ml_dsa(&self.key_pair, &key, previous)?;
+        }
         self.ml_dsa_key = Some(key);
         self.sign_with_ml_dsa = sign_with_ml_dsa;
+        Ok(self)
+    }
+
+    /// Retains one previous ML-DSA-65 public key for verification only.
+    ///
+    /// # Errors
+    ///
+    /// Requires a current ML-DSA key and distinct key IDs and key material.
+    pub fn with_previous_ml_dsa(mut self, key: MlDsa65PublicKey) -> Result<Self, ServerError> {
+        let current = self.ml_dsa_key.as_ref().ok_or_else(|| {
+            ServerError::Configuration("previous ML-DSA key requires a current ML-DSA key".into())
+        })?;
+        validate_previous_ml_dsa(&self.key_pair, current, &key)?;
+        self.previous_ml_dsa_key = Some(key);
         Ok(self)
     }
 
@@ -1074,9 +1103,69 @@ fn jwt_ml_dsa_settings(
     Ok(key.map(|key| (key, sign_with_ml_dsa)))
 }
 
+fn validate_previous_ml_dsa(
+    ed: &Ed25519KeyPair,
+    current: &MlDsa65KeyPair,
+    previous: &MlDsa65PublicKey,
+) -> Result<(), ServerError> {
+    let kid = previous.kid();
+    if kid.is_empty()
+        || kid == ed.kid()
+        || kid == current.kid()
+        || previous.to_bytes() == current.public_key().to_bytes()
+    {
+        return Err(ServerError::Configuration(
+            "previous ML-DSA key must have a distinct non-empty kid and distinct key material"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+fn previous_ml_dsa_settings(
+    kid: Result<String, env::VarError>,
+    public: Result<String, env::VarError>,
+) -> Result<Option<MlDsa65PublicKey>, ServerError> {
+    match (kid, public) {
+        (Err(env::VarError::NotPresent), Err(env::VarError::NotPresent)) => Ok(None),
+        (Ok(kid), Ok(encoded)) if !kid.trim().is_empty() => {
+            let bytes = URL_SAFE_NO_PAD.decode(encoded.trim()).map_err(|_| {
+                ServerError::Configuration("invalid previous ML-DSA public key encoding".into())
+            })?;
+            MlDsa65PublicKey::from_bytes(kid.trim(), &bytes)
+                .map(Some)
+                .map_err(|_| {
+                    ServerError::Configuration("invalid previous ML-DSA public key length".into())
+                })
+        }
+        _ => Err(ServerError::Configuration(
+            "set both previous ML-DSA public key and kid, or neither".into(),
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn previous_ml_dsa_settings_accept_only_a_complete_public_key() {
+        let key = MlDsa65KeyPair::from_seed("retired", [42; 32]).public_key();
+        let encoded = URL_SAFE_NO_PAD.encode(key.to_bytes());
+        let parsed = previous_ml_dsa_settings(Ok("retired".into()), Ok(encoded.clone()))
+            .expect("decode")
+            .expect("previous key");
+        assert_eq!(parsed.kid(), key.kid());
+        assert_eq!(parsed.to_bytes(), key.to_bytes());
+        assert!(previous_ml_dsa_settings(Err(env::VarError::NotPresent), Ok(encoded)).is_err());
+        assert!(previous_ml_dsa_settings(Ok("retired".into()), Ok("AA".into())).is_err());
+        assert!(previous_ml_dsa_settings(
+            Err(env::VarError::NotPresent),
+            Err(env::VarError::NotPresent),
+        )
+        .expect("unconfigured")
+        .is_none());
+    }
 
     use std::path::PathBuf;
 

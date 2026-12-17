@@ -4432,3 +4432,61 @@ fn ml_dsa_kid_must_differ_from_ed25519_kid() {
         .with_ml_dsa(key, true)
         .is_err());
 }
+
+#[tokio::test]
+async fn ml_dsa_overlap_preserves_old_tokens_without_signing_with_the_old_key() {
+    let fixture = tempdir().expect("tempdir");
+    let old = || aunsorm_jwt::MlDsa65KeyPair::from_seed("previous", [19; 32]);
+    let new = || aunsorm_jwt::MlDsa65KeyPair::from_seed("current", [23; 32]);
+    let start = |config: ServerConfig| {
+        let mut config = config;
+        config.ledger = LedgerBackend::Sqlite(fixture.path().join("ledger.sqlite"));
+        build_router(&Arc::new(ServerState::try_new(config).expect("state")))
+    };
+    let config = || test_config(false, None, None);
+    let old_app = start(config().with_ml_dsa(old(), true).expect("old config"));
+    let old_token = issue_media_token(&old_app).await;
+    drop(old_app);
+
+    let overlap = start(
+        config()
+            .with_ml_dsa(new(), true)
+            .expect("new config")
+            .with_previous_ml_dsa(old().public_key())
+            .expect("overlap config"),
+    );
+    let (_, jwks) = send_json(&overlap, "GET", "/.well-known/jwks.json", None, &[]).await;
+    let keys = jwks["keys"].as_array().expect("keys");
+    assert_eq!(keys.len(), 3);
+    assert_eq!(keys[2]["kid"], "previous");
+    assert!(keys[2].get("priv").is_none() && keys[2].get("d").is_none());
+    assert!(remote_verify(&overlap, &old_token).await.valid);
+    let new_token = issue_media_token(&overlap).await;
+    assert_eq!(token_header(&new_token)["kid"], "current");
+    assert!(remote_verify(&overlap, &new_token).await.valid);
+    drop(overlap);
+
+    let retired = start(config().with_ml_dsa(new(), true).expect("retired config"));
+    assert!(!remote_verify(&retired, &old_token).await.valid);
+    assert!(remote_verify(&retired, &new_token).await.valid);
+}
+
+#[test]
+fn previous_ml_dsa_overlap_rejects_collisions_and_requires_current_key() {
+    let pair = |kid| aunsorm_jwt::MlDsa65KeyPair::from_seed(kid, [17; 32]);
+    let config = || test_config(false, None, None);
+    assert!(config()
+        .with_previous_ml_dsa(pair("old").public_key())
+        .is_err());
+    for key in [
+        aunsorm_jwt::MlDsa65KeyPair::from_seed("test", [18; 32]),
+        aunsorm_jwt::MlDsa65KeyPair::from_seed("current", [18; 32]),
+        pair("old"),
+    ] {
+        assert!(config()
+            .with_ml_dsa(pair("current"), true)
+            .expect("current")
+            .with_previous_ml_dsa(key.public_key())
+            .is_err());
+    }
+}

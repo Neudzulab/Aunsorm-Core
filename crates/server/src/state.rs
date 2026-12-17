@@ -1804,6 +1804,7 @@ impl ServerState {
             strict,
             key_pair,
             ml_dsa_key,
+            previous_ml_dsa_key,
             sign_with_ml_dsa,
             ledger,
             fabric: fabric_chaincode,
@@ -1836,6 +1837,12 @@ impl ServerState {
             ));
             verification_keys.push(VerificationKey::MlDsa65(ml_public));
             jwks_keys.push(ml_dsa.to_jwk());
+        }
+        if let Some(previous) = previous_ml_dsa_key {
+            let jwk = previous.to_jwk();
+            transparency_keys.push((previous.kid().to_owned(), previous.to_bytes(), jwk.clone()));
+            jwks_keys.push(jwk);
+            verification_keys.push(VerificationKey::MlDsa65(previous));
         }
         let signer = match ml_dsa_key {
             Some(ml_dsa) if sign_with_ml_dsa => JwtSigner::new_ml_dsa_65(ml_dsa),
