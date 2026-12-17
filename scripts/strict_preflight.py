@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import json
 import os
 import re
@@ -142,6 +143,34 @@ def check(env: dict[str, str]) -> int:
         report.emit("FAIL", "AUNSORM_CLOCK_ATTESTATION", "JSON değil ya da signature_b64 boş")
 
     strict_clock_raw = env.get("AUNSORM_STRICT_CLOCK")
+    url = get("AUNSORM_CLOCK_REFRESH_URL")
+    if url:
+        authority_id = get("AUNSORM_CLOCK_AUTHORITY_ID")
+        public_key = get("AUNSORM_CLOCK_AUTHORITY_PUBKEY_B64URL")
+        raw_key = None
+        try:
+            decoded = base64.b64decode(public_key + "=", altchars=b"-_", validate=True)
+            canonical = base64.urlsafe_b64encode(decoded).decode("ascii").rstrip("=")
+            if len(decoded) == 32 and canonical == public_key:
+                raw_key = decoded
+        except (binascii.Error, ValueError):
+            pass
+        if not authority_id or len(authority_id.encode("utf-8")) > 256:
+            report.emit("FAIL", "AUNSORM_CLOCK_AUTHORITY_ID", "clock profile id required")
+        elif raw_key is not None and isinstance(attestation, dict):
+            fingerprint = hashlib.sha256(raw_key).hexdigest()
+            if attestation.get("authority_id") != authority_id or attestation.get(
+                "authority_fingerprint_hex"
+            ) != fingerprint:
+                report.emit("FAIL", "clock profile metadata", "authority configuration differs")
+            else:
+                report.emit("OK", "clock profile metadata", "authority configuration matches")
+        if raw_key is None:
+            report.emit("FAIL", "AUNSORM_CLOCK_AUTHORITY_PUBKEY_B64URL", "32-byte base64url key required")
+        else:
+            report.emit("OK", "AUNSORM_CLOCK_AUTHORITY_PUBKEY_B64URL", "public key encoding")
+        report.emit("INFO", "clock profile signature", "verified by the server at startup")
+
     if falsy(strict_clock_raw):
         report.emit(
             "WARN",
@@ -149,12 +178,11 @@ def check(env: dict[str, str]) -> int:
             "0: saat attestation koşulları gevşek (NTP sunucusu kurulunca kaldırın)",
         )
     else:
-        url = get("AUNSORM_CLOCK_REFRESH_URL")
         if not url:
             report.emit(
                 "FAIL",
                 "AUNSORM_CLOCK_REFRESH_URL",
-                "strict saat için zorunlu; sunucu yoksa AUNSORM_STRICT_CLOCK=0",
+                "strict clock requires a configured authority URL",
             )
         elif urlparse(url).scheme != "https":
             report.emit("FAIL", "AUNSORM_CLOCK_REFRESH_URL", "https olmalı")

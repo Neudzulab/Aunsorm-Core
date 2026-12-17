@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -57,12 +58,51 @@ pub struct SecureClockSnapshot {
 }
 
 impl SecureClockSnapshot {
+    /// Canonical, domain-separated bytes for the clock attestation v1 profile.
+    ///
+    /// The authority identifier is length-prefixed UTF-8. The fingerprint is
+    /// 32 raw SHA-256 bytes; all integers use big-endian encoding.
+    ///
+    /// # Errors
+    /// Returns an error for invalid authority metadata.
+    pub fn signature_payload_v1(&self) -> Result<Vec<u8>, ClockError> {
+        if self.authority_id.is_empty()
+            || self.authority_id.len() > 256
+            || self.authority_fingerprint_hex.len() != 64
+        {
+            return Err(ClockError::InvalidSignaturePayload);
+        }
+        let authority_len = u32::try_from(self.authority_id.len())
+            .map_err(|_| ClockError::InvalidSignaturePayload)?;
+        let fingerprint = hex::decode(&self.authority_fingerprint_hex)
+            .map_err(|_| ClockError::InvalidSignaturePayload)?;
+        let mut payload = b"AUNSORM-CLOCK-ATTESTATION-V1\0".to_vec();
+        payload.extend_from_slice(&authority_len.to_be_bytes());
+        payload.extend_from_slice(self.authority_id.as_bytes());
+        payload.extend_from_slice(&fingerprint);
+        payload.extend_from_slice(&self.unix_time_ms.to_be_bytes());
+        payload.push(self.stratum);
+        payload.extend_from_slice(&self.round_trip_ms.to_be_bytes());
+        payload.extend_from_slice(&self.dispersion_ms.to_be_bytes());
+        payload.extend_from_slice(&self.estimated_offset_ms.to_be_bytes());
+        Ok(payload)
+    }
+
     /// Returns the attested UNIX time as [`SystemTime`].
     fn attested_time(&self) -> Result<SystemTime, ClockError> {
         UNIX_EPOCH
             .checked_add(Duration::from_millis(self.unix_time_ms))
             .ok_or(ClockError::TimestampOverflow)
     }
+}
+
+/// Authenticated clock evidence verification using an independently configured trust anchor.
+pub trait ClockSignatureVerifier: std::fmt::Debug + Send + Sync {
+    /// Validates the signature and binds the snapshot to the configured authority.
+    ///
+    /// # Errors
+    /// Returns an error if the evidence does not meet the signature profile.
+    fn verify_signature(&self, snapshot: &SecureClockSnapshot) -> Result<(), ClockError>;
 }
 
 /// Result of a successful clock validation.
@@ -114,6 +154,15 @@ pub enum ClockError {
     /// Signature or MAC payload is missing.
     #[error("clock attestation signature missing")]
     MissingSignature,
+    /// Authority configuration does not meet the signed clock profile.
+    #[error("invalid clock signing authority")]
+    InvalidSigningAuthority,
+    /// Authority metadata cannot be encoded for the signed clock profile.
+    #[error("invalid clock signature payload")]
+    InvalidSignaturePayload,
+    /// Evidence does not match the configured signed clock profile.
+    #[error("clock attestation signature validation failed")]
+    InvalidAttestationSignature,
     /// Conversion from unix timestamp overflowed the `SystemTime` domain.
     #[error("clock attestation timestamp overflow")]
     TimestampOverflow,
@@ -123,6 +172,7 @@ pub enum ClockError {
 #[derive(Debug, Clone)]
 pub struct SecureClockVerifier {
     authorities: HashSet<String>,
+    signature_verifier: Option<Arc<dyn ClockSignatureVerifier>>,
     max_stratum: u8,
     max_round_trip: Duration,
     max_dispersion: Duration,
@@ -131,7 +181,8 @@ pub struct SecureClockVerifier {
 }
 
 impl SecureClockVerifier {
-    /// Builds a new verifier.
+    /// Builds a verifier for local clock metadata and policy limits.
+    /// Use [`Self::authenticated`] for signed authority evidence.
     ///
     /// # Errors
     /// Returns [`ClockError::EmptyAuthorities`] when the authority list is empty.
@@ -172,6 +223,7 @@ impl SecureClockVerifier {
             .collect::<HashSet<_>>();
         Ok(Self {
             authorities: normalized,
+            signature_verifier: None,
             max_stratum,
             max_round_trip,
             max_dispersion,
@@ -180,8 +232,8 @@ impl SecureClockVerifier {
         })
     }
 
-    /// Provides a hardened default verifier accepting only stratum <= 3 sources.
-    /// The caller must still supply the trust anchor list.
+    /// Provides tight default timing limits for local clock metadata.
+    /// Use [`Self::authenticated`] for signed authority evidence.
     ///
     /// # Errors
     /// Returns [`ClockError::EmptyAuthorities`] when the authority list is empty.
@@ -208,37 +260,21 @@ impl SecureClockVerifier {
         )
     }
 
-    /// Creates a verifier with configurable `max_age` for different environments.
+    /// Creates a metadata and timing verifier with a configurable `max_age`.
     ///
-    /// **Production**: Use 30s `max_age` with real NTP server that refreshes attestation every ~15s
-    /// **Staging/Development**: Use higher `max_age` (300s) if using static/manual attestations
+    /// For a signed authority profile, use [`Self::authenticated`].
     ///
     /// # Errors
-    /// Returns [`ClockError`] when the verifier cannot be constructed for the
-    /// provided authorities, for example if the attestation policy parameters
-    /// overflow their supported range.
-    /// Creates a verifier with configurable `max_age` for different environments.
-    ///
-    /// **Production**: Use 30s `max_age` with real NTP server that refreshes attestation every ~15s
-    /// **Staging/Development**: Use higher `max_age` (300s) if using static/manual attestations
+    /// Returns [`ClockError`] when the configuration is invalid.
     ///
     /// # Examples
     /// ```
     /// use std::time::Duration;
     /// use aunsorm_core::clock::{ClockAuthority, SecureClockVerifier};
-    ///
     /// let authority = ClockAuthority::new("ntp.example.org", "0123...");
-    ///
-    /// // Development: Tolerant of static attestations
-    /// let dev_verifier = SecureClockVerifier::configurable(
-    ///     vec![authority.clone()],
-    ///     Duration::from_secs(300), // 5 minutes
-    /// )?;
-    ///
-    /// // Production: Strict NTP freshness
-    /// let prod_verifier = SecureClockVerifier::configurable(
+    /// let verifier = SecureClockVerifier::configurable(
     ///     vec![authority],
-    ///     Duration::from_secs(30),
+    ///     Duration::from_secs(300),
     /// )?;
     /// # Ok::<(), aunsorm_core::clock::ClockError>(())
     /// ```
@@ -254,6 +290,26 @@ impl SecureClockVerifier {
             Duration::from_millis(150),
             max_age,
         )
+    }
+
+    /// Builds a signed clock verifier with the standard timing limits.
+    ///
+    /// # Errors
+    /// Returns an error if the configured authority list is empty.
+    pub fn authenticated(
+        authorities: Vec<ClockAuthority>,
+        max_age: Duration,
+        signature_verifier: Arc<dyn ClockSignatureVerifier>,
+    ) -> Result<Self, ClockError> {
+        let mut verifier = Self::configurable(authorities, max_age)?;
+        verifier.signature_verifier = Some(signature_verifier);
+        Ok(verifier)
+    }
+
+    /// Returns whether this verifier requires signed authority evidence.
+    #[must_use]
+    pub const fn is_authenticated(&self) -> bool {
+        self.signature_verifier.is_some()
     }
 
     /// Validates the provided snapshot, returning the canonical timestamp and
@@ -302,6 +358,9 @@ impl SecureClockVerifier {
             return Err(ClockError::UntrustedAuthority {
                 fingerprint_hex: snapshot.authority_fingerprint_hex.clone(),
             });
+        }
+        if let Some(verifier) = &self.signature_verifier {
+            verifier.verify_signature(snapshot)?;
         }
         if snapshot.stratum == 0 || snapshot.stratum > self.max_stratum {
             return Err(ClockError::InvalidStratum {

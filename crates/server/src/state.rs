@@ -1930,10 +1930,6 @@ impl ServerState {
         calibration_fingerprint: String,
         clock_refresh: Option<ClockRefreshConfig>,
     ) -> Result<ClockRuntime, ServerError> {
-        let authority = ClockAuthority::new(
-            clock_snapshot.authority_id.clone(),
-            clock_snapshot.authority_fingerprint_hex.clone(),
-        );
         let max_age_secs = clock_max_age.as_secs();
         if max_age_secs > 60 {
             tracing::warn!(
@@ -1941,10 +1937,22 @@ impl ServerState {
                 max_age_secs
             );
         }
-        let clock_verifier = Arc::new(SecureClockVerifier::configurable(
-            vec![authority],
-            clock_max_age,
-        )?);
+        let clock_verifier = Arc::new(if let Some(refresh) = &clock_refresh {
+            let authority = refresh.signing_authority().ok_or_else(|| {
+                ServerError::Configuration("clock refresh requires a signing authority".into())
+            })?;
+            SecureClockVerifier::authenticated(
+                vec![authority.authority()],
+                clock_max_age,
+                Arc::new((*authority).clone()),
+            )?
+        } else {
+            let authority = ClockAuthority::new(
+                clock_snapshot.authority_id.clone(),
+                clock_snapshot.authority_fingerprint_hex.clone(),
+            );
+            SecureClockVerifier::configurable(vec![authority], clock_max_age)?
+        });
         let validation = clock_verifier.verify(&clock_snapshot)?;
         let calibration_fingerprint_owned = calibration_fingerprint;
         let audit_proof = Arc::new(RwLock::new(AuditProof::new(

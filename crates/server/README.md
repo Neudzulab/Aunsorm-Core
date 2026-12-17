@@ -27,7 +27,24 @@ curl -X POST http://${HOST:-localhost}:50010/oauth/token \
 - PKCE yalnızca `S256` ile desteklenir; diğer yöntemler reddedilir.
 - JTI deposu zorunludur; yoksa doğrulama hatası döner.
 - Tüm rastgelelik `AunsormNativeRng` ile üretilir, `OsRng` kullanımına izin verilmez.
-- Clock attestation `AUNSORM_CLOCK_MAX_AGE_SECS` ve `AUNSORM_CALIBRATION_FINGERPRINT` ile doğrulanır.
+- Clock profili zaman penceresi, otorite kimliği ve yapılandırılmış anahtarla değerlendirilir.
+
+## Clock authority v1
+
+HTTPS yenileme profili için `AUNSORM_CLOCK_REFRESH_URL`,
+`AUNSORM_CLOCK_AUTHORITY_ID` ve `AUNSORM_CLOCK_AUTHORITY_PUBKEY_B64URL`
+birlikte yapılandırılır. Public key 32 ham Ed25519 baytının padding olmayan
+base64url kodlamasıdır; anahtar konfigürasyonu otorite cevabından bağımsız
+yürütülür. Özel anahtar yalnız otoriteye aittir. Üretimde zaman penceresi
+30 saniye ve yenileme aralığı en fazla 15 saniye olmalıdır.
+
+Otorite, ölçümden elde ettiği `SecureClockSnapshot` alanlarının
+`signature_payload_v1()` çıktısını imzalar. Profilde otorite fingerprint'i
+ham public key'in SHA-256 hex özetidir; `signature_b64` padding olmayan
+base64url Ed25519 imzasıdır. Başlangıç için taze ve aynı profille imzalanmış
+`AUNSORM_CLOCK_ATTESTATION` gerekir. HTTPS endpoint'i aynı şemayı döndürür.
+Bu kütüphane, otorite ölçüm/anahtar sağlama hizmetinin dağıtımı değildir.
+Otorite servisi ile entegrasyon ve bağımsız inceleme ayrı yapılmalıdır.
 
 ## HTTP/3 ve PCM datagramları
 `GET /http3/capabilities` kimlik doğrulaması gerektirmeyen yetenek keşfidir.
