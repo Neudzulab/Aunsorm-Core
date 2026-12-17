@@ -1000,6 +1000,10 @@ fn protected_mlkem_seed_local_backend() {
         assert!(&shared[..] == capsule.shared_secret());
         #[cfg(feature = "kms-mlkem-packet")]
         exercise_protected_packet(&client, &record, &expected, &recipient);
+        #[cfg(feature = "kms-managed-pq")]
+        if algorithm == SeedAlgorithm::MlKem768 {
+            exercise_managed_packet(&client, &record, &expected, &public);
+        }
         for index in 0..record.len() {
             let mut altered = record;
             altered[index] ^= 1;
@@ -1392,4 +1396,110 @@ fn checkpointed_local_restore_checks_independent_authority_and_generation() {
         .restore_local_backup_bound(&intended, &encryption_key, deadline, &approval)
         .unwrap();
     assert_ne!(client.key_kid(&descriptor).unwrap(), before);
+}
+
+#[cfg(feature = "kms-managed-pq")]
+fn exercise_managed_packet(
+    client: &KmsClient,
+    seed_record: &[u8; 92],
+    seed: &crate::MlKemSeedContext,
+    public_key: &[u8],
+) {
+    use crate::managed_packet::{
+        open_managed_packet, seal_managed_packet, ManagedPacketScope, ManagedWriteGrant,
+    };
+    use aunsorm_core::{calibration::calib_from_text, salts::Salts, KdfPreset, KdfProfile};
+    use aunsorm_packet::{AeadAlgorithm, DecryptParams, EncryptParams};
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    let issuer = SigningKey::from_bytes(&[17; 32]);
+    let verifier = issuer.verifying_key();
+    let scope = ManagedPacketScope {
+        application: "example",
+        deployment: "example-test",
+        license_id: "550e8400-e29b-41d4-a716-446655440000",
+        calibration_sha256: &[42; 32],
+        key_ref: "example/keys/1",
+        seed,
+        public_key,
+        seed_record,
+    };
+    let claims = serde_json::json!({
+        "iss": "https://case.example.test", "aud": "urn:aunsorm:managed-pq:example",
+        "sub": scope.deployment, "jti": "0123456789abcdef0123456789abcdef",
+        "iat": 100, "nbf": 100, "exp": 86500, "licenseVersion": 2,
+        "operation": "managed-pq:write", "licenseId": scope.license_id,
+        "profile": "mlkem768-v2", "calibrationSha256": hex::encode(scope.calibration_sha256),
+        "rotation": {"generation": 1, "keyRef": scope.key_ref}
+    });
+    let header = URL_SAFE_NO_PAD
+        .encode(br#"{"alg":"EdDSA","kid":"fixture","typ":"aunsorm-managed-pq+jwt"}"#);
+    let signed = format!(
+        "{header}.{}",
+        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap())
+    );
+    let jws = format!(
+        "{signed}.{}",
+        URL_SAFE_NO_PAD.encode(issuer.sign(signed.as_bytes()).to_bytes())
+    );
+    let grant = ManagedWriteGrant {
+        compact_jws: &jws,
+        verifying_key: &verifier,
+        issuer: "https://case.example.test",
+        kid: "fixture",
+        now: 400,
+    };
+    let (calibration, _) = calib_from_text(b"fixture-org-salt", "managed packet").unwrap();
+    let salts = Salts::new(vec![1; 16], vec![2; 16], vec![3; 16]).unwrap();
+    let profile = KdfProfile::preset(KdfPreset::Low);
+    let write = EncryptParams {
+        password: "test fixture password",
+        password_salt: b"fixture-password",
+        calibration: &calibration,
+        salts: &salts,
+        aad: b"row:42 sender:1 recipient:2",
+        plaintext: b"synthetic managed record",
+        profile,
+        algorithm: AeadAlgorithm::AesGcm,
+        kem: None,
+        strict: true,
+    };
+    let packet = seal_managed_packet(client, &scope, &grant, &write).unwrap();
+    let expired = ManagedWriteGrant {
+        now: 86_500,
+        ..grant
+    };
+    assert!(seal_managed_packet(client, &scope, &expired, &write).is_err());
+
+    let read = DecryptParams {
+        password: write.password,
+        password_salt: write.password_salt,
+        calibration: &calibration,
+        salts: &salts,
+        aad: write.aad,
+        strict: true,
+        profile,
+        packet: &packet,
+    };
+    assert_eq!(
+        open_managed_packet(client, &scope, &read).unwrap(),
+        write.plaintext
+    );
+    let wrong_row = DecryptParams {
+        aad: b"row:43 sender:1 recipient:2",
+        ..read
+    };
+    assert!(open_managed_packet(client, &scope, &wrong_row).is_err());
+    let corrupt = DecryptParams {
+        packet: "not-a-packet",
+        ..read
+    };
+    assert!(open_managed_packet(client, &scope, &corrupt).is_err());
+    let wrong_scope = ManagedPacketScope {
+        deployment: "another-deployment",
+        ..scope
+    };
+    assert!(open_managed_packet(client, &wrong_scope, &read).is_err());
+    assert!(seal_managed_packet(client, &wrong_scope, &expired, &write).is_err());
 }
