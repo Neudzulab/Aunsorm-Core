@@ -4,6 +4,7 @@ use aunsorm_pqc::kem::{KemAlgorithm, KemPublicKey};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 use crate::{KmsClient, KmsError, MlKemSeedContext, Result, SeedAlgorithm};
 
@@ -84,6 +85,51 @@ pub struct ManagedWriteGrant<'a> {
     pub now: u64,
 }
 
+/// Authenticated time classification, not authorization for either write profile.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ManagedGrantTemporalEvidence {
+    /// The signed activation time is after the trusted clock sample.
+    NotYetValid,
+    /// The trusted clock sample is in the signed half-open interval.
+    WithinWindow,
+    /// The trusted clock sample is at or after the authenticated expiration.
+    Expired(ExpiredManagedGrantEvidence),
+}
+
+/// Evidence of an authentic, exactly scope-bound grant reaching its signed expiry.
+///
+/// This does not establish whether this was the last accepted grant, whether
+/// the scope is revoked, or whether the clock is healthy. It does not permit
+/// either write profile. Match the digest to an independent latest-accepted
+/// checkpoint and use independent site policy before considering standard writes.
+#[derive(Debug)]
+pub struct ExpiredManagedGrantEvidence {
+    issued_at: u64,
+    expires_at: u64,
+    token_sha256: [u8; 32],
+}
+
+impl ExpiredManagedGrantEvidence {
+    /// Signed activation time in Unix seconds.
+    #[must_use]
+    pub const fn issued_at(&self) -> u64 {
+        self.issued_at
+    }
+
+    /// Signed expiration boundary in Unix seconds.
+    #[must_use]
+    pub const fn expires_at(&self) -> u64 {
+        self.expires_at
+    }
+
+    /// SHA-256 of the exact authenticated compact JWS bytes.
+    #[must_use]
+    pub const fn token_sha256(&self) -> &[u8; 32] {
+        &self.token_sha256
+    }
+}
+
 fn valid_issuer(origin: &str) -> bool {
     let Some(origin) = origin.strip_prefix("https://") else {
         return false;
@@ -159,9 +205,13 @@ fn invalid_scope() -> KmsError {
 }
 
 impl ManagedWriteGrant<'_> {
-    fn verify(&self, scope: &ManagedPacketScope<'_>) -> Result<()> {
+    fn authenticate(&self, scope: &ManagedPacketScope<'_>) -> Result<GrantClaims> {
         let jws = self.compact_jws;
-        if jws.len() > 4096 || !valid_issuer(self.issuer) || !valid_kid(self.kid) {
+        if jws.len() > 4096
+            || !valid_issuer(self.issuer)
+            || !valid_kid(self.kid)
+            || self.now > MAX_JSON_INTEGER
+        {
             return Err(invalid_grant());
         }
         let (signed, signature) = jws.rsplit_once('.').ok_or_else(invalid_grant)?;
@@ -209,8 +259,6 @@ impl ManagedWriteGrant<'_> {
             || claims.jti.len() != 32
             || !claims.jti.bytes().all(lowercase_hex)
             || claims.iat != claims.nbf
-            || claims.nbf > self.now
-            || self.now >= claims.exp
             || claims.exp > MAX_JSON_INTEGER
             || claims.iat.checked_add(86_400) != Some(claims.exp)
             || claims.extras.license_version != 2
@@ -223,20 +271,69 @@ impl ManagedWriteGrant<'_> {
         {
             return Err(invalid_grant());
         }
+        Ok(claims)
+    }
+
+    fn verify(&self, scope: &ManagedPacketScope<'_>) -> Result<()> {
+        let claims = self.authenticate(scope)?;
+        if self.now < claims.nbf || self.now >= claims.exp {
+            return Err(invalid_grant());
+        }
         Ok(())
+    }
+
+    /// Authenticate the grant with the pinned Case issuer and signing key,
+    /// match its signed deployment scope claims, and classify its validity
+    /// window against the caller's trusted clock sample.
+    ///
+    /// This does not establish clock authority, current accepted generation, or
+    /// KMS custody. It does not authenticate the tenant, recipient, wrapping key
+    /// identifiers, local public key, or wrapped seed from the scope object.
+    /// It grants no permission for standard writes and does not replace the
+    /// active-only verification in [`seal_managed_packet`].
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid time input, scope, signing key, or token and claims.
+    pub fn temporal_evidence(
+        &self,
+        scope: &ManagedPacketScope<'_>,
+    ) -> Result<ManagedGrantTemporalEvidence> {
+        scope.validate()?;
+        let claims = self.authenticate(scope)?;
+        if self.now < claims.nbf {
+            Ok(ManagedGrantTemporalEvidence::NotYetValid)
+        } else if self.now < claims.exp {
+            Ok(ManagedGrantTemporalEvidence::WithinWindow)
+        } else {
+            Ok(ManagedGrantTemporalEvidence::Expired(
+                ExpiredManagedGrantEvidence {
+                    issued_at: claims.iat,
+                    expires_at: claims.exp,
+                    token_sha256: Sha256::digest(self.compact_jws.as_bytes()).into(),
+                },
+            ))
+        }
     }
 }
 
 impl ManagedPacketScope<'_> {
-    fn bind(&self, record_context: &[u8]) -> Result<Vec<u8>> {
+    fn validate(&self) -> Result<()> {
         if !matches!(self.application, "antaryon" | "myeoffice")
             || !valid_deployment(self.deployment)
             || !valid_license_id(self.license_id)
             || !valid_key_ref(self.key_ref)
             || self.seed.algorithm != SeedAlgorithm::MlKem768
             || !(1..=MAX_JSON_INTEGER).contains(&self.seed.generation)
-            || record_context.len() > 4096
         {
+            return Err(invalid_scope());
+        }
+        Ok(())
+    }
+
+    fn bind(&self, record_context: &[u8]) -> Result<Vec<u8>> {
+        self.validate()?;
+        if record_context.len() > 4096 {
             return Err(invalid_scope());
         }
         let generation = self.seed.generation.to_be_bytes();
@@ -326,7 +423,12 @@ pub fn open_managed_packet(
 
 #[cfg(test)]
 mod tests {
-    use super::{valid_deployment, valid_issuer, valid_key_ref, valid_kid, valid_license_id};
+    use super::{
+        valid_deployment, valid_issuer, valid_key_ref, valid_kid, valid_license_id,
+        ManagedGrantTemporalEvidence, ManagedPacketScope, ManagedWriteGrant, MlKemSeedContext,
+        SeedAlgorithm, VerifyingKey, MAX_JSON_INTEGER,
+    };
+    use sha2::{Digest, Sha256};
 
     #[test]
     fn case_binding_grammar() {
@@ -341,5 +443,88 @@ mod tests {
         assert!(!valid_license_id("2A0A9f3e-aa4d-45bb-b9f8-6baba7537fbc"));
         assert!(valid_key_ref("local/myeoffice/key-7"));
         assert!(!valid_key_ref("/local/myeoffice/key-7"));
+    }
+
+    #[test]
+    fn signed_case_grant_time_is_evidence_not_write_authority() {
+        let fixture_bytes = include_str!("../tests/fixtures/managed_pq_case_v2.json");
+        let fixture: serde_json::Value = serde_json::from_str(fixture_bytes).unwrap();
+        let binding = &fixture["expected_binding"];
+        let key_bytes: [u8; 32] = hex::decode(fixture["public_key_hex"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let key = VerifyingKey::from_bytes(&key_bytes).unwrap();
+        let token = fixture["jws"].as_str().unwrap();
+        let start = fixture["now"].as_u64().unwrap();
+        let end = start + 86_400;
+        let calibration: [u8; 32] = hex::decode(binding["calibration_sha256"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let seed = MlKemSeedContext {
+            tenant_id: [1; 16],
+            recipient_id: [2; 16],
+            wrapping_key_id: [3; 16],
+            generation: binding["generation"].as_u64().unwrap(),
+            algorithm: SeedAlgorithm::MlKem768,
+        };
+        // Temporal inspection deliberately does not access a physical seed.
+        let mut scope = ManagedPacketScope {
+            application: binding["application"].as_str().unwrap(),
+            deployment: binding["deployment"].as_str().unwrap(),
+            license_id: binding["license_id"].as_str().unwrap(),
+            calibration_sha256: &calibration,
+            key_ref: binding["key_ref"].as_str().unwrap(),
+            seed: &seed,
+            public_key: &[],
+            seed_record: &[0; 92],
+        };
+        let grant = |now| ManagedWriteGrant {
+            compact_jws: token,
+            verifying_key: &key,
+            issuer: binding["issuer"].as_str().unwrap(),
+            kid: binding["kid"].as_str().unwrap(),
+            now,
+        };
+        assert!(matches!(
+            grant(start - 1).temporal_evidence(&scope).unwrap(),
+            ManagedGrantTemporalEvidence::NotYetValid
+        ));
+        assert!(grant(start - 1).verify(&scope).is_err());
+        for now in [start, end - 1] {
+            assert!(matches!(
+                grant(now).temporal_evidence(&scope).unwrap(),
+                ManagedGrantTemporalEvidence::WithinWindow
+            ));
+            grant(now).verify(&scope).unwrap();
+        }
+        let observed = grant(end).temporal_evidence(&scope).unwrap();
+        let ManagedGrantTemporalEvidence::Expired(evidence) = observed else {
+            panic!("signed grant did not classify as expired at its boundary");
+        };
+        assert_eq!(evidence.issued_at(), start);
+        assert_eq!(evidence.expires_at(), end);
+        let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        assert_eq!(evidence.token_sha256(), &digest);
+        assert!(grant(end).verify(&scope).is_err());
+        let invalid_clock = grant(MAX_JSON_INTEGER + 1);
+        assert!(invalid_clock.temporal_evidence(&scope).is_err());
+
+        let other_key = ed25519_dalek::SigningKey::from_bytes(&[99; 32]).verifying_key();
+        let wrong_signer = ManagedWriteGrant {
+            verifying_key: &other_key,
+            ..grant(end)
+        };
+        assert!(wrong_signer.temporal_evidence(&scope).is_err());
+        for invalid in fixture["signed_array_cases"].as_array().unwrap() {
+            let malformed = ManagedWriteGrant {
+                compact_jws: invalid.as_str().unwrap(),
+                ..grant(end)
+            };
+            assert!(malformed.temporal_evidence(&scope).is_err());
+        }
+        scope.key_ref = "local/myeoffice/wrong";
+        assert!(grant(end).temporal_evidence(&scope).is_err());
     }
 }
