@@ -21,7 +21,7 @@ RUN useradd --system --uid 10007 aunsorm-id
 
 WORKDIR /srv
 COPY --from=builder /build/target/release/aunsorm-server /usr/local/bin/aunsorm-id
-COPY LICENSE NOTICE licenses/Apache-2.0.txt /usr/share/doc/aunsorm/
+COPY --chmod=0644 LICENSE NOTICE licenses/Apache-2.0.txt /usr/share/doc/aunsorm/
 
 ENV AUNSORM_LISTEN=0.0.0.0:50016
 ENV SERVICE_MODE=id-service
