@@ -1631,7 +1631,8 @@ fn local_seed_rotation_rehearsal_reopens_both_generations() {
         let config = KmsConfig::local_only_with_key(file.path(), &[9; 32]).unwrap();
         let client = KmsClient::from_config(config).unwrap();
         let restored = client.open_mlkem_seed(record, ctx, public).unwrap();
-        let recipient = KemPublicKey::from_bytes_rustcrypto(KemAlgorithm::MlKem768, public).unwrap();
+        let recipient =
+            KemPublicKey::from_bytes_rustcrypto(KemAlgorithm::MlKem768, public).unwrap();
         let capsule =
             kem::encapsulate_rustcrypto(KemAlgorithm::MlKem768, &recipient, &mut rng).unwrap();
         let shared = restored.decapsulate(capsule.ciphertext()).unwrap();
