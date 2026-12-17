@@ -1472,6 +1472,15 @@ fn exercise_managed_packet(
         ..grant
     };
     assert!(seal_managed_packet(client, &scope, &epoch, &write).is_ok());
+    let signed_array_cases = fixture["signed_array_cases"].as_array().unwrap();
+    assert_eq!(signed_array_cases.len(), 4);
+    for malformed in signed_array_cases {
+        let malformed = ManagedWriteGrant {
+            compact_jws: malformed.as_str().unwrap(),
+            ..grant
+        };
+        assert!(seal_managed_packet(client, &scope, &malformed, &write).is_err());
+    }
     let expired = ManagedWriteGrant {
         now: grant.now + 86_400,
         ..grant
