@@ -6223,11 +6223,16 @@ intermediates:
     #[test]
     fn ratchet_state_is_persisted() {
         let mut ratchet = SessionRatchet::new([9_u8; 32], [4_u8; 16], false);
-        let _ = ratchet.next_step().expect("step");
-        let file = NamedTempFile::new().expect("tmp");
-        save_ratchet_state(file.path(), &ratchet, SnapshotWrite::Replace).expect("save");
+        let directory = tempdir().expect("private fixture directory");
+        let state_path = directory.path().join("ratchet-state.json");
+        let _ = ratchet.next_step().expect("first step");
+        save_ratchet_state(&state_path, &ratchet, SnapshotWrite::Create).expect("create");
+        let _ = ratchet.next_step().expect("second step");
+        // Windows cannot atomically replace a destination whose fixture handle
+        // denies replacement. Use the CLI's create path, which closes its file.
+        save_ratchet_state(&state_path, &ratchet, SnapshotWrite::Replace).expect("replace");
         let restored =
-            load_or_initialize_ratchet(file.path(), false, None, None, None).expect("load");
+            load_or_initialize_ratchet(&state_path, false, None, None, None).expect("load");
         assert_eq!(restored.message_no(), ratchet.message_no());
     }
 
