@@ -34,7 +34,10 @@ impl ClockSigningAuthority {
     ///
     /// # Errors
     /// Returns an error for malformed authority metadata or key encoding.
-    pub fn new(authority_id: impl Into<String>, public_key_b64url: &str) -> Result<Self, ClockError> {
+    pub fn new(
+        authority_id: impl Into<String>,
+        public_key_b64url: &str,
+    ) -> Result<Self, ClockError> {
         let id = authority_id.into();
         if id.trim().is_empty() || id.len() > 256 || public_key_b64url.len() != 43 {
             return Err(ClockError::InvalidSigningAuthority);

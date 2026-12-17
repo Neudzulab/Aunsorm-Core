@@ -633,16 +633,20 @@ impl ServerConfig {
                         "AUNSORM_CLOCK_AUTHORITY_ID is required for clock refresh".to_string(),
                     )
                 })?;
-                let public_key = env::var("AUNSORM_CLOCK_AUTHORITY_PUBKEY_B64URL").map_err(|_| {
-                    ServerError::Configuration(
-                        "AUNSORM_CLOCK_AUTHORITY_PUBKEY_B64URL is required for clock refresh"
-                            .to_string(),
-                    )
-                })?;
+                let public_key =
+                    env::var("AUNSORM_CLOCK_AUTHORITY_PUBKEY_B64URL").map_err(|_| {
+                        ServerError::Configuration(
+                            "AUNSORM_CLOCK_AUTHORITY_PUBKEY_B64URL is required for clock refresh"
+                                .to_string(),
+                        )
+                    })?;
                 let authority = ClockSigningAuthority::new(authority_id, public_key.trim())?;
                 Some(
-                    ClockRefreshConfig::new(trimmed.to_string(), Duration::from_secs(interval_secs))
-                        .with_signing_authority(authority),
+                    ClockRefreshConfig::new(
+                        trimmed.to_string(),
+                        Duration::from_secs(interval_secs),
+                    )
+                    .with_signing_authority(authority),
                 )
             }
             Err(env::VarError::NotPresent) => {
