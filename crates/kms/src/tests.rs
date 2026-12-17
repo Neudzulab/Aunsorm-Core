@@ -1466,6 +1466,12 @@ fn exercise_managed_packet(
         strict: true,
     };
     let packet = seal_managed_packet(client, &scope, &grant, &write).unwrap();
+    let epoch = ManagedWriteGrant {
+        compact_jws: fixture["epoch_jws"].as_str().unwrap(),
+        now: 0,
+        ..grant
+    };
+    assert!(seal_managed_packet(client, &scope, &epoch, &write).is_ok());
     let expired = ManagedWriteGrant {
         now: grant.now + 86_400,
         ..grant
