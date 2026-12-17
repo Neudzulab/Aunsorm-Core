@@ -300,6 +300,13 @@ impl ManagedWriteGrant<'_> {
         scope: &ManagedPacketScope<'_>,
     ) -> Result<ManagedGrantTemporalEvidence> {
         scope.validate()?;
+        self.authenticated_evidence(scope)
+    }
+
+    fn authenticated_evidence(
+        &self,
+        scope: &ManagedPacketScope<'_>,
+    ) -> Result<ManagedGrantTemporalEvidence> {
         let claims = self.authenticate(scope)?;
         if self.now < claims.nbf {
             Ok(ManagedGrantTemporalEvidence::NotYetValid)
@@ -319,8 +326,14 @@ impl ManagedWriteGrant<'_> {
 
 impl ManagedPacketScope<'_> {
     fn validate(&self) -> Result<()> {
-        if !matches!(self.application, "antaryon" | "myeoffice")
-            || !valid_deployment(self.deployment)
+        if !matches!(self.application, "antaryon" | "myeoffice") {
+            return Err(invalid_scope());
+        }
+        self.validate_fields()
+    }
+
+    fn validate_fields(&self) -> Result<()> {
+        if !valid_deployment(self.deployment)
             || !valid_license_id(self.license_id)
             || !valid_key_ref(self.key_ref)
             || self.seed.algorithm != SeedAlgorithm::MlKem768
@@ -361,6 +374,39 @@ impl ManagedPacketScope<'_> {
         }
         Ok(aad)
     }
+}
+
+/// Check a signed Case-compatible grant and local KMS custody.
+///
+/// Accepts any canonical application slug for status only; this does not
+/// expand the allowlist of the packet seal/open entry points.
+///
+/// The Case verifying key and all expected scope metadata must be provisioned
+/// independently of the compact JWS. The signed key reference must be the
+/// SHA-256 reference to the exact public key validated by the encrypted seed
+/// record. The caller supplies time evidence. This function does not authorize
+/// writes, establish external freshness, or expose the opened seed.
+///
+/// # Errors
+///
+/// Rejects invalid scope, unverified grants, mismatched key references and
+/// unavailable or unauthenticated local KMS records.
+#[cfg(feature = "managed-bridge")]
+pub fn assess_managed_bridge(
+    client: &KmsClient,
+    scope: &ManagedPacketScope<'_>,
+    grant: &ManagedWriteGrant<'_>,
+) -> Result<ManagedGrantTemporalEvidence> {
+    if !valid_deployment(scope.application)
+        || scope.public_key.len() != 1184
+        || scope.key_ref != format!("sha256:{}", hex::encode(Sha256::digest(scope.public_key)))
+    {
+        return Err(invalid_scope());
+    }
+    scope.validate_fields()?;
+    let evidence = grant.authenticated_evidence(scope)?;
+    drop(client.open_mlkem_seed(scope.seed_record, scope.seed, scope.public_key)?);
+    Ok(evidence)
 }
 
 /// Seal one record under the configured current managed key.
