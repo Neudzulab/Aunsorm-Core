@@ -14,6 +14,11 @@ fixtures remain under their upstream notice; the dependency allowlist,
 dependency locks, publish exemptions, runtime, and existing tags are
 unchanged.
 
+The four Linux service preview images include the first-party terms and
+notices under `/usr/share/doc/aunsorm/`. The preview workflow compares
+those files byte-for-byte by SHA-256 against the source revision before
+saving each image.
+
 ## Release gates
 
 - Verify package manifests and matching legal files in actual Cargo/npm and
