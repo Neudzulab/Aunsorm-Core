@@ -11,12 +11,13 @@ use serde::Deserialize;
 use crate::claims::{Audience, Claims, BLANK_JTI_ERROR};
 use crate::error::{JwtError, Result};
 use crate::jti::JtiStore;
-use crate::jwk::{Ed25519PublicKey, Jwks};
+use crate::jwk::{Jwks, VerificationKey};
+use crate::mldsa::{ML_DSA_65_ALG, ML_DSA_65_SIGNATURE_LEN};
 
 /// JWT doğrulayıcı yapılandırması.
 #[derive(Clone)]
 pub struct JwtVerifier {
-    keys: HashMap<String, Ed25519PublicKey>,
+    keys: HashMap<String, VerificationKey>,
     default_kid: Option<String>,
     store: Option<Arc<dyn JtiStore>>,
     leeway: Duration,
@@ -24,13 +25,18 @@ pub struct JwtVerifier {
 
 impl JwtVerifier {
     /// Anahtar koleksiyonu ile doğrulayıcı oluşturur.
+    ///
+    /// Accepts Ed25519 and ML-DSA-65 keys (anything `Into<VerificationKey>`).
+    /// Each key only verifies tokens whose header `alg` matches its type.
     pub fn new<I>(keys: I) -> Self
     where
-        I: IntoIterator<Item = Ed25519PublicKey>,
+        I: IntoIterator,
+        I::Item: Into<VerificationKey>,
     {
         let mut map = HashMap::new();
         let mut default_kid = None;
         for key in keys {
+            let key: VerificationKey = key.into();
             default_kid.get_or_insert_with(|| key.kid().to_owned());
             map.insert(key.kid().to_owned(), key);
         }
@@ -46,16 +52,9 @@ impl JwtVerifier {
     ///
     /// # Errors
     ///
-    /// Sağlanan JWK'lar Ed25519/EdDSA formatında değilse hata döner.
+    /// Sağlanan JWK'lar Ed25519/EdDSA veya ML-DSA-65 formatında değilse hata döner.
     pub fn from_jwks(jwks: &Jwks) -> Result<Self> {
-        let map = jwks.to_map()?;
-        let default_kid = map.keys().next().cloned();
-        Ok(Self {
-            keys: map,
-            default_kid,
-            store: None,
-            leeway: Duration::from_secs(30),
-        })
+        Ok(Self::new(jwks.to_verification_keys()?))
     }
 
     /// JTI store ekler.
@@ -99,7 +98,7 @@ impl JwtVerifier {
             .map_err(|_| JwtError::Malformed)?;
 
         let header: Header = serde_json::from_slice(&header_raw)?;
-        if header.alg != "EdDSA" {
+        if header.alg != "EdDSA" && header.alg != ML_DSA_65_ALG {
             return Err(JwtError::UnsupportedAlgorithm(header.alg));
         }
         if let Some(ref typ) = header.typ {
@@ -119,10 +118,27 @@ impl JwtVerifier {
         signing_input.extend_from_slice(header_part.as_bytes());
         signing_input.push(b'.');
         signing_input.extend_from_slice(payload_part.as_bytes());
-        let signature = Signature::from_slice(&signature_raw).map_err(|_| JwtError::Signature)?;
-        key.verifying_key()
-            .verify(&signing_input, &signature)
-            .map_err(|_| JwtError::Signature)?;
+        // The key decides the algorithm: a header alg that does not match the
+        // key's type is rejected (no algorithm confusion across key types).
+        if header.alg != key.alg() {
+            return Err(JwtError::UnsupportedAlgorithm(header.alg));
+        }
+        match key {
+            VerificationKey::Ed25519(key) => {
+                let signature =
+                    Signature::from_slice(&signature_raw).map_err(|_| JwtError::Signature)?;
+                key.verifying_key()
+                    .verify(&signing_input, &signature)
+                    .map_err(|_| JwtError::Signature)?;
+            }
+            VerificationKey::MlDsa65(key) => {
+                if signature_raw.len() != ML_DSA_65_SIGNATURE_LEN
+                    || !key.verify(&signing_input, &signature_raw)
+                {
+                    return Err(JwtError::Signature);
+                }
+            }
+        }
         let claims: Claims = serde_json::from_slice(&payload_raw)?;
         self.validate_claims(&claims, options)?;
 

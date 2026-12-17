@@ -486,6 +486,7 @@ mod tests {
             crv: "Ed25519".to_string(),
             alg: "EdDSA".to_string(),
             x: "test".to_string(),
+            pub_key: String::new(),
         };
         let ledger = TransparencyLedger::new(
             LedgerBackend::Memory,

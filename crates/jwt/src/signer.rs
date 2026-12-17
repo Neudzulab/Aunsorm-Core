@@ -5,37 +5,80 @@ use serde_json::json;
 
 use crate::claims::Claims;
 use crate::error::Result;
-use crate::jwk::Ed25519KeyPair;
+use crate::jwk::{Ed25519KeyPair, VerificationKey};
+use crate::mldsa::{MlDsa65KeyPair, ML_DSA_65_ALG};
 
 #[cfg(feature = "kms")]
 use aunsorm_kms::{KeyDescriptor as KmsKeyDescriptor, KmsClient};
 #[cfg(feature = "kms")]
 use ed25519_dalek::VerifyingKey;
 
-/// JWT imzalayıcı.
+/// JWT imzalayıcı (`EdDSA` veya `ML-DSA-65`).
 #[derive(Clone)]
 pub struct JwtSigner {
-    key: Ed25519KeyPair,
+    key: SignerKey,
+}
+
+#[derive(Clone)]
+enum SignerKey {
+    Ed25519(Box<Ed25519KeyPair>),
+    MlDsa65(MlDsa65KeyPair),
 }
 
 impl JwtSigner {
-    /// Yeni bir imzalayıcı oluşturur.
+    /// Ed25519 (`alg: "EdDSA"`) imzalayıcı oluşturur.
     #[allow(clippy::missing_const_for_fn)]
     #[must_use]
     pub fn new(key: Ed25519KeyPair) -> Self {
-        Self { key }
+        Self {
+            key: SignerKey::Ed25519(Box::new(key)),
+        }
+    }
+
+    /// ML-DSA-65 (`alg: "ML-DSA-65"`) imzalayıcı oluşturur.
+    #[allow(clippy::missing_const_for_fn)]
+    #[must_use]
+    pub fn new_ml_dsa_65(key: MlDsa65KeyPair) -> Self {
+        Self {
+            key: SignerKey::MlDsa65(key),
+        }
     }
 
     /// Kullanılan `kid` değerini döndürür.
     #[must_use]
     pub fn kid(&self) -> &str {
-        self.key.kid()
+        match &self.key {
+            SignerKey::Ed25519(key) => key.kid(),
+            SignerKey::MlDsa65(key) => key.kid(),
+        }
     }
 
-    /// Dahili `Ed25519KeyPair`'e referans döndürür (örn. JWE şifrelemesi için).
+    /// JWS `alg` header value this signer emits.
     #[must_use]
-    pub const fn key_pair(&self) -> &Ed25519KeyPair {
-        &self.key
+    pub const fn alg(&self) -> &'static str {
+        match &self.key {
+            SignerKey::Ed25519(_) => "EdDSA",
+            SignerKey::MlDsa65(_) => ML_DSA_65_ALG,
+        }
+    }
+
+    /// The matching verification key.
+    #[must_use]
+    pub fn verification_key(&self) -> VerificationKey {
+        match &self.key {
+            SignerKey::Ed25519(key) => VerificationKey::Ed25519(key.public_key()),
+            SignerKey::MlDsa65(key) => VerificationKey::MlDsa65(key.public_key()),
+        }
+    }
+
+    /// Dahili `Ed25519KeyPair`'e referans döndürür (örn. JWE şifrelemesi için);
+    /// ML-DSA-65 imzalayıcıda `None`.
+    #[must_use]
+    pub fn key_pair(&self) -> Option<&Ed25519KeyPair> {
+        match &self.key {
+            SignerKey::Ed25519(key) => Some(key.as_ref()),
+            SignerKey::MlDsa65(_) => None,
+        }
     }
 
     /// Claims'i imzalayıp JWT üretir.
@@ -48,18 +91,21 @@ impl JwtSigner {
         claims.validate_custom_claims()?;
         claims.validate_temporal_consistency()?;
         let header = json!({
-            "alg": "EdDSA",
+            "alg": self.alg(),
             "typ": "JWT",
-            "kid": self.key.kid(),
+            "kid": self.kid(),
         });
         let header_encoded = encode_part(&header)?;
         let payload_encoded = encode_part(claims)?;
         let signing_input = format!("{header_encoded}.{payload_encoded}");
-        let signature = self
-            .key
-            .signing_key()
-            .sign(signing_input.as_bytes())
-            .to_bytes();
+        let signature = match &self.key {
+            SignerKey::Ed25519(key) => key
+                .signing_key()
+                .sign(signing_input.as_bytes())
+                .to_bytes()
+                .to_vec(),
+            SignerKey::MlDsa65(key) => key.sign(signing_input.as_bytes())?,
+        };
         let token = format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(signature));
         Ok(token)
     }

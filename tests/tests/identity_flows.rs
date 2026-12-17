@@ -232,6 +232,7 @@ fn identity_flow_alpha_roundtrip() {
         crv: "Ed25519".to_string(),
         alg: "EdDSA".to_string(),
         x: URL_SAFE_NO_PAD.encode(offline_verifying.as_bytes()),
+        pub_key: String::new(),
     };
     let offline_public = Ed25519PublicKey::from_jwk(&jwk).expect("offline public");
     let kid_from_client = client.key_kid(&descriptor).expect("kid from client");

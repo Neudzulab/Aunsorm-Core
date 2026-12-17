@@ -586,6 +586,7 @@ fn kms_signer_roundtrip() {
         crv: "Ed25519".into(),
         alg: "EdDSA".into(),
         x: URL_SAFE_NO_PAD.encode(verifying.as_bytes()),
+        pub_key: String::new(),
     };
     let public = crate::Ed25519PublicKey::from_jwk(&jwk).expect("public jwk");
     let store: Arc<dyn JtiStore> = Arc::new(InMemoryJtiStore::default());
@@ -608,4 +609,303 @@ fn verify_requires_store_when_jti_enforced() {
         .verify(&token, &VerificationOptions::default())
         .expect_err("store required");
     assert!(matches!(err, JwtError::MissingJtiStore));
+}
+
+// --- ML-DSA-65 (FIPS 204) JWS -------------------------------------------------
+
+fn mldsa_claims() -> Claims {
+    let mut claims = Claims::new();
+    claims.issuer = Some("https://issuer".into());
+    claims.subject = Some("user-pq".into());
+    claims.set_issued_now();
+    claims.set_expiration_from_now(Duration::from_secs(600));
+    claims
+}
+
+fn mldsa_options() -> VerificationOptions {
+    VerificationOptions {
+        require_jti: false,
+        ..VerificationOptions::default()
+    }
+}
+
+fn decode_segment(segment: &str) -> Vec<u8> {
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(segment)
+        .expect("base64url")
+}
+
+fn encode_segment(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+#[test]
+fn ml_dsa_65_sign_and_verify_roundtrip() {
+    let key = crate::MlDsa65KeyPair::from_seed("pq-1", [3_u8; 32]);
+    let signer = JwtSigner::new_ml_dsa_65(key.clone());
+    assert_eq!(signer.alg(), crate::ML_DSA_65_ALG);
+    let token = signer.sign(&mut mldsa_claims()).expect("jwt");
+
+    let parts: Vec<&str> = token.split('.').collect();
+    let header: serde_json::Value = serde_json::from_slice(&decode_segment(parts[0])).unwrap();
+    assert_eq!(header["alg"], "ML-DSA-65");
+    assert_eq!(header["kid"], "pq-1");
+    assert_eq!(
+        decode_segment(parts[2]).len(),
+        crate::ML_DSA_65_SIGNATURE_LEN
+    );
+
+    let verifier = JwtVerifier::new([key.public_key()]);
+    let claims = verifier.verify(&token, &mldsa_options()).expect("verified");
+    assert_eq!(claims.subject.as_deref(), Some("user-pq"));
+}
+
+#[test]
+fn ml_dsa_65_key_from_seed_is_deterministic() {
+    let a = crate::MlDsa65KeyPair::from_seed("k", [9_u8; 32])
+        .public_key()
+        .to_bytes();
+    let b = crate::MlDsa65KeyPair::from_seed("k", [9_u8; 32])
+        .public_key()
+        .to_bytes();
+    let c = crate::MlDsa65KeyPair::from_seed("k", [8_u8; 32])
+        .public_key()
+        .to_bytes();
+    assert_eq!(a.len(), crate::ML_DSA_65_PUBLIC_KEY_LEN);
+    assert_eq!(a, b);
+    assert_ne!(a, c);
+}
+
+#[test]
+fn ml_dsa_65_rejects_tampered_signature_and_payload() {
+    let key = crate::MlDsa65KeyPair::from_seed("pq-1", [4_u8; 32]);
+    let token = JwtSigner::new_ml_dsa_65(key.clone())
+        .sign(&mut mldsa_claims())
+        .expect("jwt");
+    let verifier = JwtVerifier::new([key.public_key()]);
+    let parts: Vec<&str> = token.split('.').collect();
+
+    let mut sig = decode_segment(parts[2]);
+    sig[100] ^= 0x01;
+    let tampered_sig = format!("{}.{}.{}", parts[0], parts[1], encode_segment(&sig));
+    assert!(matches!(
+        verifier.verify(&tampered_sig, &mldsa_options()),
+        Err(JwtError::Signature)
+    ));
+
+    let mut payload: serde_json::Value = serde_json::from_slice(&decode_segment(parts[1])).unwrap();
+    payload["sub"] = json!("attacker");
+    let tampered_payload = format!(
+        "{}.{}.{}",
+        parts[0],
+        encode_segment(&serde_json::to_vec(&payload).unwrap()),
+        parts[2]
+    );
+    assert!(matches!(
+        verifier.verify(&tampered_payload, &mldsa_options()),
+        Err(JwtError::Signature)
+    ));
+
+    let truncated = format!("{}.{}.{}", parts[0], parts[1], encode_segment(&sig[..64]));
+    assert!(matches!(
+        verifier.verify(&truncated, &mldsa_options()),
+        Err(JwtError::Signature)
+    ));
+}
+
+#[test]
+fn rejects_algorithm_confusion_between_key_types() {
+    let mut rng = StdRng::seed_from_u64(7);
+    let ed = Ed25519KeyPair::generate_with_rng("shared-kid", &mut rng).expect("ed25519");
+    let pq = crate::MlDsa65KeyPair::from_seed("shared-kid", [5_u8; 32]);
+
+    // EdDSA token presented to a verifier that holds an ML-DSA key under the same kid.
+    let ed_token = JwtSigner::new(ed.clone())
+        .sign(&mut mldsa_claims())
+        .expect("jwt");
+    let pq_verifier = JwtVerifier::new([pq.public_key()]);
+    assert!(matches!(
+        pq_verifier.verify(&ed_token, &mldsa_options()),
+        Err(JwtError::UnsupportedAlgorithm(_))
+    ));
+
+    // ML-DSA token presented to an Ed25519-only verifier.
+    let pq_token = JwtSigner::new_ml_dsa_65(pq)
+        .sign(&mut mldsa_claims())
+        .expect("jwt");
+    let ed_verifier = JwtVerifier::new([ed.public_key()]);
+    assert!(matches!(
+        ed_verifier.verify(&pq_token, &mldsa_options()),
+        Err(JwtError::UnsupportedAlgorithm(_))
+    ));
+
+    // Header rewritten to EdDSA over an ML-DSA signature: still rejected.
+    let parts: Vec<&str> = pq_token.split('.').collect();
+    let forged_header = encode_segment(br#"{"alg":"EdDSA","typ":"JWT","kid":"shared-kid"}"#);
+    let forged = format!("{forged_header}.{}.{}", parts[1], parts[2]);
+    assert!(ed_verifier.verify(&forged, &mldsa_options()).is_err());
+
+    let none_header = encode_segment(br#"{"alg":"none","typ":"JWT","kid":"shared-kid"}"#);
+    let none_token = format!("{none_header}.{}.", parts[1]);
+    assert!(matches!(
+        pq_verifier.verify(&none_token, &mldsa_options()),
+        Err(JwtError::UnsupportedAlgorithm(_))
+    ));
+}
+
+#[test]
+fn mixed_jwks_verifies_both_algorithms_and_serializes_akp() {
+    let mut rng = StdRng::seed_from_u64(11);
+    let ed = Ed25519KeyPair::generate_with_rng("ed-1", &mut rng).expect("ed25519");
+    let pq = crate::MlDsa65KeyPair::from_seed("pq-1", [6_u8; 32]);
+    let jwks = crate::Jwks {
+        keys: vec![ed.to_jwk(), pq.to_jwk()],
+    };
+
+    let json = serde_json::to_value(&jwks).expect("json");
+    let ed_jwk = &json["keys"][0];
+    assert_eq!(ed_jwk["kty"], "OKP");
+    assert!(ed_jwk.get("pub").is_none(), "Ed25519 JWK shape unchanged");
+    let pq_jwk = &json["keys"][1];
+    assert_eq!(pq_jwk["kty"], "AKP");
+    assert_eq!(pq_jwk["alg"], "ML-DSA-65");
+    assert!(pq_jwk.get("crv").is_none() && pq_jwk.get("x").is_none());
+    assert_eq!(
+        decode_segment(pq_jwk["pub"].as_str().unwrap()).len(),
+        crate::ML_DSA_65_PUBLIC_KEY_LEN
+    );
+
+    let parsed: crate::Jwks = serde_json::from_value(json).expect("parse");
+    // Ed25519-only consumers keep working: to_map skips AKP keys.
+    let ed_map = parsed.to_map().expect("map");
+    assert_eq!(ed_map.len(), 1);
+    assert!(ed_map.contains_key("ed-1"));
+
+    let verifier = JwtVerifier::from_jwks(&parsed).expect("verifier");
+    let ed_token = JwtSigner::new(ed).sign(&mut mldsa_claims()).expect("jwt");
+    let pq_token = JwtSigner::new_ml_dsa_65(pq)
+        .sign(&mut mldsa_claims())
+        .expect("jwt");
+    verifier.verify(&ed_token, &mldsa_options()).expect("ed");
+    verifier.verify(&pq_token, &mldsa_options()).expect("pq");
+}
+
+#[test]
+fn ml_dsa_65_jwk_rejects_bad_members() {
+    let pq = crate::MlDsa65KeyPair::from_seed("pq-1", [6_u8; 32]);
+    let mut jwk = pq.to_jwk();
+    jwk.pub_key = encode_segment(&[0_u8; 100]);
+    assert!(crate::MlDsa65PublicKey::from_jwk(&jwk).is_err());
+
+    let mut jwk = pq.to_jwk();
+    jwk.x = "AAAA".into();
+    assert!(crate::MlDsa65PublicKey::from_jwk(&jwk).is_err());
+
+    let mut jwk = pq.to_jwk();
+    jwk.alg = "ML-DSA-87".into();
+    assert!(crate::MlDsa65PublicKey::from_jwk(&jwk).is_err());
+}
+
+#[test]
+fn ml_dsa_65_signature_verifies_with_independent_pqcrypto_implementation() {
+    use aunsorm_pqc::signature::{verify, SignatureAlgorithm, SignaturePublicKey};
+
+    let key = crate::MlDsa65KeyPair::from_seed("pq-x", [12_u8; 32]);
+    let token = JwtSigner::new_ml_dsa_65(key.clone())
+        .sign(&mut mldsa_claims())
+        .expect("jwt");
+    let (signing_input, signature) = token.rsplit_once('.').expect("jws");
+    let public =
+        SignaturePublicKey::from_bytes(SignatureAlgorithm::MlDsa65, &key.public_key().to_bytes())
+            .expect("pqcrypto public key");
+    verify(
+        SignatureAlgorithm::MlDsa65,
+        &public,
+        signing_input.as_bytes(),
+        &decode_segment(signature),
+    )
+    .expect("pqcrypto accepts the RustCrypto ML-DSA-65 JWS signature");
+}
+
+#[test]
+fn ml_dsa_65_signing_is_hedged_and_clone_keeps_key() {
+    let key = crate::MlDsa65KeyPair::from_seed("pq-h", [13_u8; 32]);
+    let message = b"same signing input";
+    let first = key.sign(message).expect("sig 1");
+    let second = key.sign(message).expect("sig 2");
+    assert_ne!(first, second, "fresh rnd per signature (FIPS 204 hedged)");
+    let public = key.public_key();
+    assert!(public.verify(message, &first));
+    assert!(public.verify(message, &second));
+    let cloned = key.clone();
+    assert_eq!(cloned.public_key().to_bytes(), key.public_key().to_bytes());
+}
+
+#[test]
+fn ml_dsa_65_rejects_wrong_signature_lengths() {
+    let key = crate::MlDsa65KeyPair::from_seed("pq-1", [14_u8; 32]);
+    let token = JwtSigner::new_ml_dsa_65(key.clone())
+        .sign(&mut mldsa_claims())
+        .expect("jwt");
+    let verifier = JwtVerifier::new([key.public_key()]);
+    let parts: Vec<&str> = token.split('.').collect();
+    let sig = decode_segment(parts[2]);
+    let short = format!(
+        "{}.{}.{}",
+        parts[0],
+        parts[1],
+        encode_segment(&sig[..sig.len() - 1])
+    );
+    let mut longer = sig;
+    longer.push(0);
+    let long = format!("{}.{}.{}", parts[0], parts[1], encode_segment(&longer));
+    for bad in [short, long] {
+        assert!(matches!(
+            verifier.verify(&bad, &mldsa_options()),
+            Err(JwtError::Signature)
+        ));
+    }
+}
+
+#[test]
+fn jwks_rejects_duplicate_kids_and_mixed_members() {
+    let mut rng = StdRng::seed_from_u64(21);
+    let ed = Ed25519KeyPair::generate_with_rng("same", &mut rng).expect("ed25519");
+    let pq = crate::MlDsa65KeyPair::from_seed("same", [15_u8; 32]);
+    let duplicate = crate::Jwks {
+        keys: vec![ed.to_jwk(), pq.to_jwk()],
+    };
+    assert!(JwtVerifier::from_jwks(&duplicate).is_err());
+
+    let mut okp_with_pub = ed.to_jwk();
+    okp_with_pub.pub_key = pq.to_jwk().pub_key;
+    assert!(crate::Ed25519PublicKey::from_jwk(&okp_with_pub).is_err());
+
+    let mut bad_base64 = pq.to_jwk();
+    bad_base64.pub_key = "not base64url!".into();
+    assert!(crate::MlDsa65PublicKey::from_jwk(&bad_base64).is_err());
+}
+
+#[test]
+fn token_without_kid_uses_first_key_and_its_algorithm() {
+    let mut rng = StdRng::seed_from_u64(23);
+    let ed = Ed25519KeyPair::generate_with_rng("ed-1", &mut rng).expect("ed25519");
+    let pq = crate::MlDsa65KeyPair::from_seed("pq-1", [16_u8; 32]);
+    let verifier = JwtVerifier::new([
+        crate::VerificationKey::from(ed.public_key()),
+        crate::VerificationKey::from(pq.public_key()),
+    ]);
+    let pq_token = JwtSigner::new_ml_dsa_65(pq)
+        .sign(&mut mldsa_claims())
+        .expect("jwt");
+    let parts: Vec<&str> = pq_token.split('.').collect();
+    let no_kid = encode_segment(br#"{"alg":"ML-DSA-65","typ":"JWT"}"#);
+    let token = format!("{no_kid}.{}.{}", parts[1], parts[2]);
+    // The default key is the first (Ed25519); an ML-DSA header cannot use it.
+    assert!(matches!(
+        verifier.verify(&token, &mldsa_options()),
+        Err(JwtError::UnsupportedAlgorithm(_))
+    ));
 }

@@ -56,7 +56,7 @@ use aunsorm_core::{
 };
 use aunsorm_jwt::SqliteJtiStore;
 use aunsorm_jwt::{
-    Audience, Claims, Ed25519KeyPair, Ed25519PublicKey, Jwk, Jwks, JwtSigner, JwtVerifier,
+    Audience, Claims, Ed25519KeyPair, Jwk, Jwks, JwtSigner, JwtVerifier, VerificationKey,
     VerificationOptions,
 };
 use aunsorm_kms::{
@@ -4825,23 +4825,30 @@ fn find_invalid_nested_key(value: &Value, parent: &str) -> Option<String> {
     }
 }
 
-fn load_verification_keys(args: &JwtVerifyArgs) -> CliResult<Vec<Ed25519PublicKey>> {
-    let mut map: BTreeMap<String, Ed25519PublicKey> = BTreeMap::new();
+fn load_verification_keys(args: &JwtVerifyArgs) -> CliResult<Vec<VerificationKey>> {
+    // Ed25519 and ML-DSA-65 (`kty: "AKP"`) keys; each verifies only its own `alg`.
+    let mut map: BTreeMap<String, VerificationKey> = BTreeMap::new();
     for path in &args.jwks_files {
         let jwks: Jwks = read_json_file(path)?;
-        for jwk in jwks.keys {
-            let key = Ed25519PublicKey::from_jwk(&jwk)?;
-            map.insert(jwk.kid.clone(), key);
+        for key in jwks.to_verification_keys()? {
+            map.insert(key.kid().to_string(), key);
         }
     }
     for path in &args.jwk_files {
         let jwk: Jwk = read_json_file(path)?;
-        let key = Ed25519PublicKey::from_jwk(&jwk)?;
-        map.insert(jwk.kid.clone(), key);
+        let key = Jwks { keys: vec![jwk] }
+            .to_verification_keys()?
+            .into_iter()
+            .next()
+            .ok_or(CliError::MissingJwtMaterial)?;
+        map.insert(key.kid().to_string(), key);
     }
     for path in &args.key_files {
         let key = load_jwt_keypair(path)?;
-        map.insert(key.kid().to_string(), key.public_key());
+        map.insert(
+            key.kid().to_string(),
+            VerificationKey::Ed25519(key.public_key()),
+        );
     }
     Ok(map.into_values().collect())
 }

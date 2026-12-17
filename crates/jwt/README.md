@@ -44,6 +44,28 @@ curl -X POST http://${HOST:-localhost}:50011/oauth/token \
 
 > **Not:** `service-client` gizli anahtarını `AUNSORM_SERVICE_CLIENT_SECRET` ortam değişkeni ile geçersiz kılabilirsiniz.
 
+## ML-DSA-65 (post-quantum) imzalar
+
+`JwtSigner::new_ml_dsa_65(MlDsa65KeyPair)` produces JWS tokens with
+`alg: "ML-DSA-65"` (FIPS 204, RustCrypto `ml-dsa`), signing the JWS signing
+input with an empty context using the deterministic variant of ML-DSA.Sign.
+Keys come from a 32-byte seed (`MlDsa65KeyPair::from_seed`) or from
+`AunsormNativeRng` (`generate`). The JWK follows the IETF "ML-DSA for JOSE and
+COSE" draft: `kty: "AKP"`, `alg: "ML-DSA-65"`, `pub` (base64url of the
+1952-byte public key); signatures are 3309 bytes, so a token is about 4.5 KB.
+
+`JwtVerifier` accepts Ed25519 and ML-DSA-65 keys together (`new` with any
+`Into<VerificationKey>`, or `from_jwks`). The key decides the algorithm: a
+header `alg` that does not match the key type is rejected, so a token cannot be
+moved between key types. `Jwks::to_map` still returns only Ed25519 keys and
+skips `AKP` entries, so Ed25519-only consumers keep working when a JWKS also
+publishes an ML-DSA key; `Jwks::to_verification_keys` returns both.
+
+Existing `EdDSA` tokens, JWKs and `JwtSigner::new` are unchanged.
+`JwtSigner::key_pair` now returns `Option<&Ed25519KeyPair>` (`None` for an
+ML-DSA signer), and `Jwk` has a `pub_key` (`"pub"`) member that is empty and not
+serialized for Ed25519 keys.
+
 ## Güvenlik Notları
 - Sadece Ed25519 algoritması desteklenir; diğer algoritmalar açıkça reddedilir.
 - JWK/JWKS çıktıları RFC 8037 uyumlu (`OKP`/`Ed25519`) olup `kid` alanı zorunludur.
