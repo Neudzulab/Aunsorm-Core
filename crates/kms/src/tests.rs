@@ -810,12 +810,13 @@ fn pkcs11_wrapped_public_metadata_mismatch_and_malformed_values_fail_closed() {
 #[cfg(feature = "kms-mlkem-seed")]
 fn local_seed_store_fixture(
     purpose: &str,
+    wrapping_id: [u8; 16],
     wrapping_key: &[u8],
     fallback: bool,
 ) -> (NamedTempFile, KmsClient) {
     use zeroize::Zeroizing;
 
-    let id = hex::encode([3_u8; 16]);
+    let id = hex::encode(wrapping_id);
     let mut file = NamedTempFile::new().unwrap();
     let doc = serde_json::json!({
         "version": 2,
@@ -949,7 +950,8 @@ fn protected_mlkem_seed_local_backend() {
     let mut native = crate::AunsormNativeRng::try_new().unwrap();
     let mut wrapping_key = Zeroizing::new([0_u8; 32]);
     native.try_fill_bytes(&mut wrapping_key[..]).unwrap();
-    let (_file, client) = local_seed_store_fixture("mlkem-seed-wrap", &wrapping_key[..], true);
+    let (_file, client) =
+        local_seed_store_fixture("mlkem-seed-wrap", [3; 16], &wrapping_key[..], true);
     let locator = BackendLocator::new(BackendKind::Local, hex::encode([3_u8; 16]));
     assert!(matches!(
         client.wrap_key(&locator, b"generic payload", b"aad"),
@@ -963,7 +965,7 @@ fn protected_mlkem_seed_local_backend() {
     // A valid seed envelope must not be accepted by a generic-purpose key,
     // even if the identifier and AES material are exactly the same.
     let (_generic_file, generic_client) =
-        local_seed_store_fixture("aes256-wrap", &wrapping_key[..], false);
+        local_seed_store_fixture("aes256-wrap", [3; 16], &wrapping_key[..], false);
 
     for (algorithm, kem_algorithm, suite) in [
         (SeedAlgorithm::MlKem768, KemAlgorithm::MlKem768, 1_u8),
@@ -1407,7 +1409,8 @@ fn managed_pq_packet_accepts_case_grant_and_preserves_historical_reads() {
     let mut native = crate::AunsormNativeRng::try_new().unwrap();
     let mut wrapping_key = Zeroizing::new([0_u8; 32]);
     native.try_fill_bytes(&mut wrapping_key[..]).unwrap();
-    let (_file, client) = local_seed_store_fixture("mlkem-seed-wrap", &wrapping_key[..], true);
+    let (_file, client) =
+        local_seed_store_fixture("mlkem-seed-wrap", [3; 16], &wrapping_key[..], true);
     let seed = MlKemSeedContext {
         tenant_id: [1; 16],
         recipient_id: [2; 16],
@@ -1561,4 +1564,81 @@ fn assert_managed_grant_bounds(
         ..*grant
     };
     assert!(seal_managed_packet(client, scope, &expired, write).is_err());
+}
+
+#[cfg(all(unix, feature = "kms-mlkem-seed", feature = "kms-seed-reservation"))]
+#[test]
+fn local_seed_rotation_rehearsal_reopens_both_generations() {
+    use aunsorm_pqc::experimental_mlkem::NativeRngBridge;
+    use aunsorm_pqc::kem::{self, KemAlgorithm, KemPublicKey};
+    use rand_core::RngCore;
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use zeroize::Zeroizing;
+
+    use crate::seed_reservation::{SeedReservationAnchor, SeedReservationLedger};
+    use crate::{MlKemSeedContext, SeedAlgorithm, SeedKey};
+
+    // Fixture-only: independent test namespaces and a trusted temporary directory
+    // are not an independently freshness-protected production authority.
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let metadata = fs::symlink_metadata(dir.path()).unwrap();
+    let anchor = SeedReservationAnchor {
+        directory: dir.path(),
+        uid: metadata.uid(),
+        device: metadata.dev(),
+        inode: metadata.ino(),
+    };
+    let authority = [1; 16];
+    let mut ledger = SeedReservationLedger::initialize(anchor, authority).unwrap();
+    let mut rng = NativeRngBridge::try_new().unwrap();
+    let mut native = crate::AunsormNativeRng::try_new().unwrap();
+    let mut stored = Vec::new();
+
+    for version in [1_u8, 2] {
+        let scope = [version; 32];
+        let wrapping_id = [version; 16];
+        let mut wrapping_key = Zeroizing::new([0_u8; 32]);
+        native.try_fill_bytes(&mut wrapping_key[..]).unwrap();
+        let (file, client) =
+            local_seed_store_fixture("mlkem-seed-wrap", wrapping_id, &wrapping_key[..], false);
+        let seed = SeedKey::generate(SeedAlgorithm::MlKem768, &mut rng).unwrap();
+        let public = seed.public_key();
+        let ctx = MlKemSeedContext {
+            tenant_id: [42; 16],
+            recipient_id: [version; 16],
+            wrapping_key_id: wrapping_id,
+            generation: u64::from(version),
+            algorithm: SeedAlgorithm::MlKem768,
+        };
+
+        ledger.register_namespace(scope, 1).unwrap();
+        assert_eq!(ledger.reserve_slot(scope).unwrap().ordinal, 1);
+        // The synthetic writer is not a production use of the receipt.
+        // It stays in the test and consumes a fresh dedicated KEK once.
+        let record = seal_seed_fixture(&seed, &ctx, &public, 1, &wrapping_key[..], &mut native);
+        drop(client);
+        stored.push((file, ctx, public, record));
+    }
+    assert_ne!(stored[0].2, stored[1].2);
+    drop(ledger);
+
+    let mut ledger = SeedReservationLedger::open_existing(anchor, authority).unwrap();
+    for (i, (file, ctx, public, record)) in stored.iter().enumerate() {
+        let scope = [ctx.recipient_id[0]; 32];
+        assert!(ledger.reserve_slot(scope).is_err());
+        let config = KmsConfig::local_only_with_key(file.path(), &[9; 32]).unwrap();
+        let client = KmsClient::from_config(config).unwrap();
+        let restored = client.open_mlkem_seed(record, ctx, public).unwrap();
+        let recipient = KemPublicKey::from_bytes_rustcrypto(KemAlgorithm::MlKem768, public).unwrap();
+        let capsule =
+            kem::encapsulate_rustcrypto(KemAlgorithm::MlKem768, &recipient, &mut rng).unwrap();
+        let shared = restored.decapsulate(capsule.ciphertext()).unwrap();
+        assert!(&shared[..] == capsule.shared_secret());
+        let (_, other_ctx, other_public, _) = &stored[1 - i];
+        assert!(client
+            .open_mlkem_seed(record, other_ctx, other_public)
+            .is_err());
+    }
 }
