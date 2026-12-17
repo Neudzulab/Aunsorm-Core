@@ -1,7 +1,7 @@
 # aunsorm-jwt
 
 ## Servisin Görevi
-JWT katmanı Ed25519 (EdDSA) imzalı token üretimi ve doğrulamasını sağlar. JTI kontrolü zorunlu olup eksik veya devre dışı bırakılmış depolarda doğrulama hatası üretir.
+JWT katmanı Ed25519 (`EdDSA`) ve `ML-DSA-65` imzalı token üretimi ve doğrulamasını destekler. Sunucuda Ed25519 varsayılandır; ML-DSA-65 imzalama açıkça yapılandırılır. Kitaplık doğrulama seçeneklerinde JTI kontrolü varsayılan olarak zorunludur; bu seçenek açıkken eksik JTI veya JTI deposu doğrulama hatasına neden olur.
 
 ## Portlar
 - **50011** — Auth servisindeki JWT uçları (gateway üzerinden erişilir)
@@ -32,7 +32,7 @@ curl -X POST http://${HOST:-localhost}:50011/oauth/token \
 
 ```json
 {
-  "access_token": "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9...",
+  "access_token": "<signed-jwt>",
   "token_type": "Bearer",
   "expires_in": 600,
   "refreshToken": "...",
@@ -48,7 +48,7 @@ curl -X POST http://${HOST:-localhost}:50011/oauth/token \
 
 `JwtSigner::new_ml_dsa_65(MlDsa65KeyPair)` produces JWS tokens with
 `alg: "ML-DSA-65"` (FIPS 204, RustCrypto `ml-dsa`), signing the JWS signing
-input with an empty context using the deterministic variant of ML-DSA.Sign.
+input with an empty context using the hedged (randomized) variant of ML-DSA.Sign.
 Keys come from a 32-byte seed (`MlDsa65KeyPair::from_seed`) or from
 `AunsormNativeRng` (`generate`). The JWK follows the IETF "ML-DSA for JOSE and
 COSE" draft: `kty: "AKP"`, `alg: "ML-DSA-65"`, `pub` (base64url of the
@@ -67,9 +67,11 @@ ML-DSA signer), and `Jwk` has a `pub_key` (`"pub"`) member that is empty and not
 serialized for Ed25519 keys.
 
 ## Güvenlik Notları
-- Sadece Ed25519 algoritması desteklenir; diğer algoritmalar açıkça reddedilir.
-- JWK/JWKS çıktıları RFC 8037 uyumlu (`OKP`/`Ed25519`) olup `kid` alanı zorunludur.
-- JTI store WAL kipinde açılır ve eşzamanlı erişimlere karşı test edilir.
+- Yalnız `EdDSA` (Ed25519) ve `ML-DSA-65` doğrulanır. İmzalı `alg` alanı, seçilen doğrulama anahtarının algoritmasıyla eşleşmelidir.
+- İmzalayıcı, imzalı başlığa `kid` ekler. Bilinmeyen bir `kid` reddedilir. Eski `kid` alanı olmayan tokenlar için varsayılan doğrulayıcı yapılandırılan ilk anahtarı kullanır; başka anahtar denemez.
+- Yeni doğrulayıcılar `JwtVerifier::with_required_key_id()` ile bu eski uyumluluk davranışını kapatabilir. Sunucunun kendi anahtarlarıyla yaptığı doğrulamalarda karşılık gelen seçenek `AUNSORM_JWT_REQUIRE_KID=true`; ayarlanmamış veya `false` varsayılan davranışı korur. Bu seçenek hangi algoritmaların kabul edildiğini değiştirmez.
+- JWKS imza doğrulaması için açık anahtarları ve `kid` değerlerini yayımlar: Ed25519 için `OKP`/`Ed25519`, ML-DSA-65 için `AKP`. `kid` şifre çözme anahtarı değildir.
+- SQLite JTI deposu WAL kipinde açılır ve eşzamanlı erişimlere karşı test edilir.
 - Rastgelelik ve JTI üretimi `AunsormNativeRng` ile yapılır.
 
 ## Eski JWE formatı
