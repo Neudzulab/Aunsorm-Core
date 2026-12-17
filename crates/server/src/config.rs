@@ -826,9 +826,8 @@ impl ServerConfig {
             revocation_webhook,
             cors,
         )?;
-        let config = config.with_required_jwt_key_id(jwt_key_id_policy(env::var(
-            "AUNSORM_JWT_REQUIRE_KID",
-        ))?);
+        let config = config
+            .with_required_jwt_key_id(jwt_key_id_policy(env::var("AUNSORM_JWT_REQUIRE_KID"))?);
         let config = match jwt_ml_dsa_settings(
             &ed_kid,
             env::var("AUNSORM_JWT_SIGNING_ALG"),
@@ -1079,16 +1078,6 @@ fn jwt_key_pair(
     Ok(key_pair)
 }
 
-/// Reads the optional ML-DSA-65 JWT key (Aunsorm PQ plan, Evre 2).
-///
-/// - `AUNSORM_JWT_MLDSA_SEED_B64` (32 bytes, base64): the key, published in the
-///   JWKS and accepted by the verifier. Tokens are still signed with Ed25519.
-/// - `AUNSORM_JWT_SIGNING_ALG=ML-DSA-65`: new tokens are signed with ML-DSA-65.
-///   Always requires the seed, strict or not: the services verify each other's
-///   tokens, so an ephemeral per-process key would break them.
-/// - `AUNSORM_JWT_MLDSA_KID`: key id (default `<Ed25519 kid>-mldsa65`).
-///
-/// Returns `None` when neither a seed nor ML-DSA signing is configured.
 fn jwt_key_id_policy(value: Result<String, env::VarError>) -> Result<bool, ServerError> {
     match value {
         Err(env::VarError::NotPresent) => Ok(false),
@@ -1100,6 +1089,16 @@ fn jwt_key_id_policy(value: Result<String, env::VarError>) -> Result<bool, Serve
     }
 }
 
+/// Reads the optional ML-DSA-65 JWT key (Aunsorm PQ plan, Evre 2).
+///
+/// - `AUNSORM_JWT_MLDSA_SEED_B64` (32 bytes, base64): the key, published in the
+///   JWKS and accepted by the verifier. Tokens are still signed with Ed25519.
+/// - `AUNSORM_JWT_SIGNING_ALG=ML-DSA-65`: new tokens are signed with ML-DSA-65.
+///   Always requires the seed, strict or not: the services verify each other's
+///   tokens, so an ephemeral per-process key would break them.
+/// - `AUNSORM_JWT_MLDSA_KID`: key id (default `<Ed25519 kid>-mldsa65`).
+///
+/// Returns `None` when neither a seed nor ML-DSA signing is configured.
 fn jwt_ml_dsa_settings(
     ed_kid: &str,
     signing_alg: Result<String, env::VarError>,

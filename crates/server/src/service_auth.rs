@@ -12,7 +12,7 @@
 
 use std::{fmt, sync::Arc};
 
-use aunsorm_jwt::{JwtVerifier, VerificationOptions};
+use aunsorm_jwt::VerificationOptions;
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{header, HeaderMap, Method, Request};
@@ -158,7 +158,8 @@ pub fn authorize(
 
     let token = bearer_token(headers)
         .ok_or_else(|| ApiError::unauthorized("servis kimlik bilgisi gereklidir"))?;
-    let verifier = JwtVerifier::from_jwks(state.jwks())
+    let verifier = state
+        .stateless_verifier()
         .map_err(|err| ApiError::server_error(format!("doğrulayıcı kurulamadı: {err}")))?;
     let options = VerificationOptions {
         issuer: Some(state.issuer().to_owned()),

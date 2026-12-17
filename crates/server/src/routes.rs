@@ -5873,7 +5873,9 @@ fn jwt_key_id_policy_matches_replay_and_stateless_paths() {
         let input = format!(
             "{}.{}",
             URL_SAFE_NO_PAD.encode(header),
-            URL_SAFE_NO_PAD.encode(b"{}")
+            URL_SAFE_NO_PAD.encode(
+                br#"{"iss":"https://aunsorm.test","aud":"test-audience","role":"service","grantType":"client_credentials","clientId":"service-client"}"#
+            )
         );
         let signature = key.signing_key().sign(input.as_bytes()).to_bytes();
         format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature))
@@ -5897,6 +5899,18 @@ fn jwt_key_id_policy_matches_replay_and_stateless_paths() {
                 assert!(verifier.verify(&missing, &options).is_ok());
             }
             assert!(verifier.verify(&known, &options).is_ok());
+        }
+        let config = crate::service_auth::ServiceAuthConfig::new(None, false, Vec::new());
+        for (token, allowed) in [(&missing, !required), (&known, true)] {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                axum::http::header::AUTHORIZATION,
+                format!("Bearer {token}").parse().expect("bearer header"),
+            );
+            assert_eq!(
+                crate::service_auth::authorize(&state, &headers, &config).is_ok(),
+                allowed
+            );
         }
     }
 }
