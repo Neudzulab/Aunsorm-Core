@@ -59,9 +59,10 @@ pub fn create_aunsorm_rng() -> AunsormNativeRng {
     AunsormNativeRng::new()
 }
 
-pub use clock_refresh::{ClockRefreshError, ClockRefreshService};
+pub use clock_refresh::{ClockRefreshError, ClockRefreshService, ClockSigningAuthority};
 pub use config::{
-    CorsConfig, FabricChaincodeConfig, LedgerBackend, RevocationWebhookConfig, ServerConfig,
+    ClockRefreshConfig, CorsConfig, FabricChaincodeConfig, LedgerBackend, RevocationWebhookConfig,
+    ServerConfig,
 };
 pub use error::{ApiError, ServerError};
 pub use quic::datagram::{

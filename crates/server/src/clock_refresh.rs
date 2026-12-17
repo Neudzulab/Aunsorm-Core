@@ -10,11 +10,84 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{watch, RwLock};
 use tokio::time::interval;
 
-use aunsorm_core::clock::{ClockError, SecureClockSnapshot, SecureClockVerifier};
+use aunsorm_core::clock::{
+    ClockAuthority, ClockError, ClockSignatureVerifier, SecureClockSnapshot, SecureClockVerifier,
+};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use ed25519_dalek::{Signature, VerifyingKey};
 use reqwest::header::CONTENT_TYPE;
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 const MAX_ATTESTATION_BYTES: usize = 16 * 1024;
+
+/// Public trust anchor for the Ed25519 clock attestation v1 profile.
+#[derive(Debug, Clone)]
+pub struct ClockSigningAuthority {
+    authority: ClockAuthority,
+    public_key: VerifyingKey,
+}
+
+impl ClockSigningAuthority {
+    /// Creates an authority from an independently provisioned Ed25519 public key
+    /// (32 raw bytes, unpadded base64url).
+    ///
+    /// # Errors
+    /// Returns an error for malformed authority metadata or key encoding.
+    pub fn new(
+        authority_id: impl Into<String>,
+        public_key_b64url: &str,
+    ) -> Result<Self, ClockError> {
+        let id = authority_id.into();
+        if id.trim().is_empty() || id.len() > 256 || public_key_b64url.len() != 43 {
+            return Err(ClockError::InvalidSigningAuthority);
+        }
+        let raw: [u8; 32] = URL_SAFE_NO_PAD
+            .decode(public_key_b64url)
+            .map_err(|_| ClockError::InvalidSigningAuthority)?
+            .try_into()
+            .map_err(|_| ClockError::InvalidSigningAuthority)?;
+        let public_key =
+            VerifyingKey::from_bytes(&raw).map_err(|_| ClockError::InvalidSigningAuthority)?;
+        if public_key.is_weak() {
+            return Err(ClockError::InvalidSigningAuthority);
+        }
+        let authority = ClockAuthority::new(id, hex::encode(Sha256::digest(raw)));
+        Ok(Self {
+            authority,
+            public_key,
+        })
+    }
+
+    /// Metadata derived from the provisioned public key.
+    #[must_use]
+    pub fn authority(&self) -> ClockAuthority {
+        self.authority.clone()
+    }
+}
+
+impl ClockSignatureVerifier for ClockSigningAuthority {
+    fn verify_signature(&self, snapshot: &SecureClockSnapshot) -> Result<(), ClockError> {
+        if snapshot.authority_id != self.authority.id
+            || snapshot.authority_fingerprint_hex != self.authority.fingerprint_hex
+        {
+            return Err(ClockError::UntrustedAuthority {
+                fingerprint_hex: snapshot.authority_fingerprint_hex.clone(),
+            });
+        }
+        if snapshot.signature_b64.len() != 86 {
+            return Err(ClockError::InvalidAttestationSignature);
+        }
+        let raw = URL_SAFE_NO_PAD
+            .decode(&snapshot.signature_b64)
+            .map_err(|_| ClockError::InvalidAttestationSignature)?;
+        let signature =
+            Signature::from_slice(&raw).map_err(|_| ClockError::InvalidAttestationSignature)?;
+        self.public_key
+            .verify_strict(&snapshot.signature_payload_v1()?, &signature)
+            .map_err(|_| ClockError::InvalidAttestationSignature)
+    }
+}
 
 /// Clock attestation'ı periyodik olarak yenileyen servis
 pub struct ClockRefreshService {
@@ -46,6 +119,9 @@ impl ClockRefreshService {
     ) -> Result<Self, ClockRefreshError> {
         if let Some(url) = &ntp_url {
             Self::validate_url(url)?;
+            if !verifier.is_authenticated() {
+                return Err(ClockRefreshError::MissingSigningAuthority);
+            }
         }
 
         let (notifier, _) = watch::channel(initial.clone());
@@ -116,6 +192,7 @@ impl ClockRefreshService {
         }
 
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(5))
             .build()?;
 
@@ -198,6 +275,9 @@ impl ClockRefreshService {
 /// Errors produced by the clock refresh workflow.
 #[derive(Debug, Error)]
 pub enum ClockRefreshError {
+    /// An HTTPS refresh worker requires a provisioned signing authority.
+    #[error("clock signing authority is required for refresh")]
+    MissingSigningAuthority,
     /// The provided URL is invalid.
     #[error("clock attestation URL invalid: {0}")]
     InvalidUrl(#[from] url::ParseError),
@@ -235,6 +315,53 @@ mod tests {
     use std::time::Duration;
 
     use aunsorm_core::clock::ClockAuthority;
+
+    #[test]
+    fn signed_clock_profile_round_trip() {
+        use ed25519_dalek::{Signer as _, SigningKey};
+
+        let signing = SigningKey::from_bytes(&[41_u8; 32]);
+        let authority = ClockSigningAuthority::new(
+            "clock-fixture",
+            &URL_SAFE_NO_PAD.encode(signing.verifying_key().as_bytes()),
+        )
+        .expect("authority");
+        let metadata = authority.authority();
+        let mut snapshot = SecureClockSnapshot {
+            authority_id: metadata.id.clone(),
+            authority_fingerprint_hex: metadata.fingerprint_hex.clone(),
+            unix_time_ms: u64::try_from(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .expect("clock")
+                    .as_millis(),
+            )
+            .expect("timestamp"),
+            stratum: 2,
+            round_trip_ms: 8,
+            dispersion_ms: 10,
+            estimated_offset_ms: 1,
+            signature_b64: String::new(),
+        };
+        snapshot.signature_b64 = URL_SAFE_NO_PAD.encode(
+            signing
+                .sign(&snapshot.signature_payload_v1().expect("payload"))
+                .to_bytes(),
+        );
+        let verifier = SecureClockVerifier::authenticated(
+            vec![metadata],
+            Duration::from_secs(30),
+            Arc::new(authority),
+        )
+        .expect("verifier");
+        assert!(verifier.is_authenticated());
+        assert!(verifier.verify(&snapshot).is_ok());
+        snapshot.dispersion_ms += 1;
+        assert!(matches!(
+            verifier.verify(&snapshot),
+            Err(ClockError::InvalidAttestationSignature)
+        ));
+    }
 
     #[tokio::test]
     async fn test_dev_attestation_generation() {
