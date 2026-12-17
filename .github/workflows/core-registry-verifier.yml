@@ -1,0 +1,17 @@
+name: Core registry verifier
+on:
+  pull_request:
+    paths:
+      - 'docker/verify-core-registry.py'
+      - 'docker/test_verify_core_registry.py'
+      - '.github/workflows/core-registry-verifier.yml'
+permissions:
+  contents: read
+jobs:
+  verifier:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s docker -p test_verify_core_registry.py -v
