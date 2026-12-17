@@ -658,7 +658,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
 
-  /oauth/jwks.json:
+  /.well-known/jwks.json:
     get:
       tags:
         - OAuth 2.0
@@ -1031,22 +1031,37 @@ components:
 
     JsonWebKey:
       type: object
+      description: |
+        Ed25519 keys use `kty: OKP`, `crv: Ed25519`, `alg: EdDSA`, `x`.
+        ML-DSA-65 (FIPS 204) keys use `kty: AKP`, `alg: ML-DSA-65`, `pub`
+        (IETF "ML-DSA for JOSE and COSE" draft). A key verifies only tokens
+        whose header `alg` matches it.
+      required:
+        - kid
+        - kty
+        - alg
       properties:
         kty:
           type: string
+          enum: [OKP, AKP]
           example: OKP
-        use:
-          type: string
-          example: sig
         kid:
           type: string
           example: demo-key
+        alg:
+          type: string
+          enum: [EdDSA, ML-DSA-65]
+          example: EdDSA
         crv:
           type: string
+          description: OKP only
           example: Ed25519
         x:
           type: string
-          description: Base64url encoded public key
+          description: OKP only. Base64url encoded 32-byte Ed25519 public key
+        pub:
+          type: string
+          description: AKP only. Base64url encoded 1952-byte ML-DSA-65 public key
 
     SessionKey:
       type: object
