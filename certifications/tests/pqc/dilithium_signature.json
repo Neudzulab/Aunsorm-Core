@@ -15,7 +15,7 @@
     },
     {
       "phase": "sign",
-      "description": "Firmware manifesti SHAKE-256 ile hashlenir; `sign_detached` çıktısı 4595 bayt Dilithium imzasını üretir ve ETSI'nin önerdiği 24 ay geçerlilik politikasıyla damgalanır."
+      "description": "Firmware manifesti SHAKE-256 ile hashlenir; `sign_detached` çıktısı 3309 bayt ML-DSA-65 imzasını üretir (FIPS 204) ve ETSI'nin önerdiği 24 ay geçerlilik politikasıyla damgalanır."
     },
     {
       "phase": "verify",
