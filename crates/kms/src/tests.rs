@@ -1006,8 +1006,14 @@ fn protected_mlkem_seed_local_backend() {
                 generation: 7,
                 ..expected
             };
-            let managed_record =
-                seal_seed_fixture(&key, &managed_seed, &public, suite, &wrapping_key, &mut native);
+            let managed_record = seal_seed_fixture(
+                &key,
+                &managed_seed,
+                &public,
+                suite,
+                &wrapping_key[..],
+                &mut native,
+            );
             exercise_managed_packet(&client, &managed_record, &managed_seed, &public);
         }
         for index in 0..record.len() {
