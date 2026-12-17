@@ -282,13 +282,15 @@ impl ManagedWriteGrant<'_> {
         Ok(())
     }
 
-    /// Classify a grant's signed validity window after authenticating all claims
-    /// against the trusted issuer, key and exact supplied scope. The caller
-    /// must supply a trusted clock sample; this API does not manage time.
+    /// Authenticate the grant with the pinned Case issuer and signing key,
+    /// match its signed deployment scope claims, and classify its validity
+    /// window against the caller's trusted clock sample.
     ///
-    /// This does not check local KMS custody or an accepted-generation
-    /// checkpoint. It never grants permission for standard writes or replaces
-    /// the active-only verification in [`seal_managed_packet`].
+    /// This does not establish clock authority, current accepted generation, or
+    /// KMS custody. It does not authenticate the tenant, recipient, wrapping key
+    /// identifiers, local public key, or wrapped seed from the scope object.
+    /// It grants no permission for standard writes and does not replace the
+    /// active-only verification in [`seal_managed_packet`].
     ///
     /// # Errors
     ///
