@@ -113,6 +113,43 @@ fn valid_issuer(origin: &str) -> bool {
         })
 }
 
+fn lowercase_hex(b: u8) -> bool {
+    b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
+}
+
+fn valid_kid(kid: &str) -> bool {
+    (1..=128).contains(&kid.len())
+        && kid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+}
+
+fn valid_deployment(deployment: &str) -> bool {
+    let alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    (1..=63).contains(&deployment.len())
+        && deployment.bytes().next().is_some_and(alnum)
+        && deployment.bytes().all(|b| alnum(b) || b == b'-')
+}
+
+fn valid_license_id(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => lowercase_hex(b),
+        })
+}
+
+fn valid_key_ref(key_ref: &str) -> bool {
+    (1..=128).contains(&key_ref.len())
+        && key_ref
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        && key_ref
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
+}
+
 fn invalid_grant() -> KmsError {
     KmsError::Approval("managed PQ write grant rejected".into())
 }
@@ -124,7 +161,7 @@ fn invalid_scope() -> KmsError {
 impl ManagedWriteGrant<'_> {
     fn verify(&self, scope: &ManagedPacketScope<'_>) -> Result<()> {
         let jws = self.compact_jws;
-        if jws.len() > 4096 || !valid_issuer(self.issuer) || self.kid.is_empty() {
+        if jws.len() > 4096 || !valid_issuer(self.issuer) || !valid_kid(self.kid) {
             return Err(invalid_grant());
         }
         let (signed, signature) = jws.rsplit_once('.').ok_or_else(invalid_grant)?;
@@ -156,11 +193,7 @@ impl ManagedWriteGrant<'_> {
             || claims.aud != format!("urn:aunsorm:managed-pq:{}", scope.application)
             || claims.sub != scope.deployment
             || claims.jti.len() != 32
-            || !claims
-                .jti
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            || claims.iat == 0
+            || !claims.jti.bytes().all(lowercase_hex)
             || claims.iat != claims.nbf
             || claims.nbf > self.now
             || self.now >= claims.exp
@@ -182,7 +215,11 @@ impl ManagedWriteGrant<'_> {
 
 impl ManagedPacketScope<'_> {
     fn bind(&self, record_context: &[u8]) -> Result<Vec<u8>> {
-        if self.seed.algorithm != SeedAlgorithm::MlKem768
+        if !matches!(self.application, "antaryon" | "myeoffice")
+            || !valid_deployment(self.deployment)
+            || !valid_license_id(self.license_id)
+            || !valid_key_ref(self.key_ref)
+            || self.seed.algorithm != SeedAlgorithm::MlKem768
             || !(1..=MAX_JSON_INTEGER).contains(&self.seed.generation)
             || record_context.len() > 4096
         {
@@ -271,4 +308,24 @@ pub fn open_managed_packet(
             &bound,
         )?
         .plaintext)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{valid_deployment, valid_issuer, valid_key_ref, valid_kid, valid_license_id};
+
+    #[test]
+    fn case_binding_grammar() {
+        assert!(valid_issuer("https://case.example.test:8443"));
+        assert!(!valid_issuer("https://case.example.test:443"));
+        assert!(!valid_issuer("https://case.example.test/"));
+        assert!(valid_kid("test.key:0_9-v2"));
+        assert!(!valid_kid("test/key"));
+        assert!(valid_deployment("myeoffice-test-01"));
+        assert!(!valid_deployment("MyEoffice"));
+        assert!(valid_license_id("2a0a9f3e-aa4d-45bb-b9f8-6baba7537fbc"));
+        assert!(!valid_license_id("2A0A9f3e-aa4d-45bb-b9f8-6baba7537fbc"));
+        assert!(valid_key_ref("local/myeoffice/key-7"));
+        assert!(!valid_key_ref("/local/myeoffice/key-7"));
+    }
 }
