@@ -13,9 +13,12 @@ Restored or cloned databases can replay ordinals. The authority ID checks
 misconfiguration, not freshness. A production integration must prove continuity
 with an independent nonrollbackable authority or forbid sealing with the old
 wrapping key after recovery and independently provision a fresh, unique wrapping
-namespace. Directory ownership and all ancestors, filesystem and SQLite crash
-durability, sidecars, secure key custody, and alias prevention must be enforced
-at the serving boundary. Production catalog authorization is separate. Never
+namespace. The caller supplies an independently pinned directory identity (service UID,
+device, inode); the only filename is `seed-reservations.sqlite`. The directory
+and existing file must have modes 0700/0600 respectively. SQLite uses NOFOLLOW.
+This is not a directory-FD-based opener: ancestors, the mount namespace, and
+SQLite sidecars must be protected for the connection's entire lifetime. Secure
+key custody, filesystem crash durability, and alias prevention remain external. Production catalog authorization is separate. Never
 interpret a signed Case key reference as proof of key generation or rotation.
 
 Run on Unix: `cargo test --locked -p aunsorm-kms --no-default-features --features kms-seed-reservation seed_reservation::tests`.

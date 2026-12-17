@@ -4,10 +4,10 @@
 // commit 4ae7cd6201c8d39c5208df91da48abc3d73e73ab.
 //! Opt-in Unix reservation bookkeeping; no cryptographic operations.
 
-use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
+use rusqlite::{params, Connection, DatabaseName, OpenFlags, TransactionBehavior};
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 type Outcome<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -19,21 +19,60 @@ const TABLE: &str = "CREATE TABLE reservations(
     PRIMARY KEY(namespace)
 ) STRICT, WITHOUT ROWID";
 
-// Assumes exclusive OS ownership of the private directory (including
-// control over its ancestors). Does not defend against the owner.
-fn open(path: &Path) -> Outcome<Connection> {
-    let dir = fs::symlink_metadata(path.parent().ok_or("missing parent")?)?;
-    let file = fs::symlink_metadata(path)?;
+/// Directory identity pinned by trusted deployment configuration. The directory
+/// and its ancestors must be pre-provisioned and protected against renames,
+/// symlinks and mount changes by other principals.
+#[derive(Clone, Copy)]
+pub struct SeedReservationAnchor<'a> {
+    /// Absolute directory path, not a database filename.
+    pub directory: &'a Path,
+    /// Expected service user ID.
+    pub uid: u32,
+    /// Expected filesystem device.
+    pub device: u64,
+    /// Expected directory inode.
+    pub inode: u64,
+}
+
+const FILE: &str = "seed-reservations.sqlite";
+
+fn verify_anchor(anchor: SeedReservationAnchor<'_>) -> Outcome<PathBuf> {
+    if !anchor.directory.is_absolute() {
+        return Err("ledger directory must be absolute".into());
+    }
+    let dir = fs::symlink_metadata(anchor.directory)?;
     if !dir.is_dir()
-        || dir.mode() & 0o777 != 0o700
-        || !file.is_file()
-        || file.mode() & 0o777 != 0o600
+        || dir.mode() & 0o7777 != 0o700
+        || dir.uid() != anchor.uid
+        || dir.dev() != anchor.device
+        || dir.ino() != anchor.inode
+    {
+        return Err("ledger directory anchor mismatch".into());
+    }
+    Ok(anchor.directory.join(FILE))
+}
+
+fn verify_file(path: &Path, anchor: SeedReservationAnchor<'_>) -> Outcome<()> {
+    let file = fs::symlink_metadata(path)?;
+    if !file.is_file()
+        || file.mode() & 0o7777 != 0o600
         || file.nlink() != 1
-        || file.uid() != dir.uid()
+        || file.uid() != anchor.uid
+        || file.dev() != anchor.device
     {
         return Err("ledger custody check failed".into());
     }
-    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    Ok(())
+}
+
+fn open(anchor: SeedReservationAnchor<'_>) -> Outcome<Connection> {
+    let path = verify_anchor(anchor)?;
+    verify_file(&path, anchor)?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let db = Connection::open_with_flags(&path, flags)?;
+    if db.is_readonly(DatabaseName::Main)? {
+        return Err("ledger cannot be opened read-write".into());
+    }
     db.busy_timeout(Duration::from_secs(5))?;
     db.pragma_update(None, "synchronous", "FULL")?;
     if db.pragma_query_value(None, "synchronous", |row| row.get::<_, u32>(0))? != 2 {
@@ -46,13 +85,14 @@ fn open(path: &Path) -> Outcome<Connection> {
     Ok(db)
 }
 
-fn create(path: &Path, id: &[u8; 16]) -> Outcome<Connection> {
+fn create(anchor: SeedReservationAnchor<'_>, id: &[u8; 16]) -> Outcome<Connection> {
+    let path = verify_anchor(anchor)?;
     OpenOptions::new()
         .create_new(true)
         .write(true)
         .mode(0o600)
-        .open(path)?;
-    let mut db = open(path)?;
+        .open(&path)?;
+    let mut db = open(anchor)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch("CREATE TABLE authority(
         singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -134,8 +174,8 @@ impl SeedReservationLedger {
     ///
     /// # Errors
     /// Refuses existing paths, unsafe file custody, and storage errors.
-    pub fn initialize(path: &Path, authority: [u8; 16]) -> Outcome<Self> {
-        let db = create(path, &authority)?;
+    pub fn initialize(anchor: SeedReservationAnchor<'_>, authority: [u8; 16]) -> Outcome<Self> {
+        let db = create(anchor, &authority)?;
         Ok(Self { db, authority })
     }
 
@@ -143,8 +183,8 @@ impl SeedReservationLedger {
     ///
     /// # Errors
     /// Refuses missing or unsafe files, wrong identity, and storage errors.
-    pub fn open_existing(path: &Path, authority: [u8; 16]) -> Outcome<Self> {
-        let db = open(path)?;
+    pub fn open_existing(anchor: SeedReservationAnchor<'_>, authority: [u8; 16]) -> Outcome<Self> {
+        let db = open(anchor)?;
         identify(&db, &authority)?;
         Ok(Self { db, authority })
     }
@@ -170,28 +210,65 @@ impl SeedReservationLedger {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    fn test_anchor(directory: &Path) -> Outcome<SeedReservationAnchor<'_>> {
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
+        let meta = fs::symlink_metadata(directory)?;
+        Ok(SeedReservationAnchor {
+            directory,
+            uid: meta.uid(),
+            device: meta.dev(),
+            inode: meta.ino(),
+        })
+    }
 
     #[test]
     fn strict_custody_restart_and_burn() -> Outcome<()> {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir()?;
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
-        let path = dir.path().join("ledger.sqlite");
+        let anchor = test_anchor(dir.path())?;
+        let path = dir.path().join(FILE);
         let id = [1; 16];
-        assert!(SeedReservationLedger::open_existing(&path, id).is_err());
+        assert!(SeedReservationLedger::open_existing(anchor, id).is_err());
+        let wrong_uid = SeedReservationAnchor {
+            uid: anchor.uid ^ 1,
+            ..anchor
+        };
+        let wrong_device = SeedReservationAnchor {
+            device: anchor.device ^ 1,
+            ..anchor
+        };
+        for wrong in [wrong_uid, wrong_device] {
+            assert!(SeedReservationLedger::initialize(wrong, id).is_err());
+            assert!(!path.exists());
+        }
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755))?;
+        assert!(SeedReservationLedger::initialize(anchor, id).is_err());
+        assert!(!path.exists());
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
         let ns = [2; 32];
-        let mut db = SeedReservationLedger::initialize(&path, id)?;
-        assert!(SeedReservationLedger::initialize(&path, id).is_err());
+        let mut db = SeedReservationLedger::initialize(anchor, id)?;
+        assert!(SeedReservationLedger::initialize(anchor, id).is_err());
         assert!(db.register_namespace(ns, MAX + 1).is_err());
         db.register_namespace(ns, 2)?;
         assert!(db.register_namespace(ns, 2).is_err());
         assert_eq!(db.reserve_slot(ns)?.ordinal, 1);
         drop(db);
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
-        assert!(SeedReservationLedger::open_existing(&path, id).is_err());
+        assert!(SeedReservationLedger::open_existing(anchor, id).is_err());
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-        let mut db = SeedReservationLedger::open_existing(&path, id)?;
-        assert!(SeedReservationLedger::open_existing(&path, [3; 16]).is_err());
+        let moved = dir.path().join("original");
+        fs::rename(&path, &moved)?;
+        symlink(&moved, &path)?;
+        assert!(SeedReservationLedger::open_existing(anchor, id).is_err());
+        assert!(SeedReservationLedger::initialize(anchor, id).is_err());
+        fs::remove_file(&path)?;
+        fs::hard_link(&moved, &path)?;
+        assert!(SeedReservationLedger::open_existing(anchor, id).is_err());
+        fs::remove_file(&path)?;
+        fs::rename(&moved, &path)?;
+        let mut db = SeedReservationLedger::open_existing(anchor, id)?;
+        assert!(SeedReservationLedger::open_existing(anchor, [3; 16]).is_err());
         assert!(db.reserve_slot([4; 32]).is_err());
         assert_eq!(db.reserve_slot(ns)?.ordinal, 2);
         assert!(db.reserve_slot(ns).is_err());
@@ -200,19 +277,24 @@ mod tests {
 
     #[test]
     fn independent_connections_share_budget() -> Outcome<()> {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir()?;
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
-        let path = dir.path().join("ledger.sqlite");
+        let anchor = test_anchor(dir.path())?;
         let id = [5; 16];
         let ns = [6; 32];
-        let mut db = SeedReservationLedger::initialize(&path, id)?;
+        let mut db = SeedReservationLedger::initialize(anchor, id)?;
         db.register_namespace(ns, 4)?;
         let mut handles = Vec::new();
         for _ in 0..4 {
-            let path = path.clone();
+            let directory = anchor.directory.to_path_buf();
+            let (uid, device, inode) = (anchor.uid, anchor.device, anchor.inode);
             handles.push(std::thread::spawn(move || {
-                let mut connection = SeedReservationLedger::open_existing(&path, id).unwrap();
+                let anchor = SeedReservationAnchor {
+                    directory: &directory,
+                    uid,
+                    device,
+                    inode,
+                };
+                let mut connection = SeedReservationLedger::open_existing(anchor, id).unwrap();
                 connection.reserve_slot(ns).unwrap().ordinal
             }));
         }
