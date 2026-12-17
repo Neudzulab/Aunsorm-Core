@@ -4446,6 +4446,7 @@ async fn ml_dsa_overlap_preserves_old_tokens_without_signing_with_the_old_key() 
     let config = || test_config(false, None, None);
     let old_app = start(config().with_ml_dsa(old(), true).expect("old config"));
     let old_token = issue_media_token(&old_app).await;
+    let old_for_retirement = issue_media_token(&old_app).await;
     drop(old_app);
 
     let overlap = start(
@@ -4464,11 +4465,12 @@ async fn ml_dsa_overlap_preserves_old_tokens_without_signing_with_the_old_key() 
     let new_token = issue_media_token(&overlap).await;
     assert_eq!(token_header(&new_token)["kid"], "current");
     assert!(remote_verify(&overlap, &new_token).await.valid);
+    let new_for_retirement = issue_media_token(&overlap).await;
     drop(overlap);
 
     let retired = start(config().with_ml_dsa(new(), true).expect("retired config"));
-    assert!(!remote_verify(&retired, &old_token).await.valid);
-    assert!(remote_verify(&retired, &new_token).await.valid);
+    assert!(!remote_verify(&retired, &old_for_retirement).await.valid);
+    assert!(remote_verify(&retired, &new_for_retirement).await.valid);
 }
 
 #[test]
