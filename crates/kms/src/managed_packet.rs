@@ -174,18 +174,32 @@ impl ManagedWriteGrant<'_> {
             .verify_strict(signed.as_bytes(), &signature)
             .map_err(|_| invalid_grant())?;
         let (header, claims) = signed.split_once('.').ok_or_else(invalid_grant)?;
-        let header: GrantHeader = serde_json::from_slice(
-            &URL_SAFE_NO_PAD
-                .decode(header)
-                .map_err(|_| invalid_grant())?,
-        )
-        .map_err(|_| invalid_grant())?;
-        let claims: GrantClaims = serde_json::from_slice(
-            &URL_SAFE_NO_PAD
-                .decode(claims)
-                .map_err(|_| invalid_grant())?,
-        )
-        .map_err(|_| invalid_grant())?;
+        let header_bytes = URL_SAFE_NO_PAD
+            .decode(header)
+            .map_err(|_| invalid_grant())?;
+        let claims_bytes = URL_SAFE_NO_PAD
+            .decode(claims)
+            .map_err(|_| invalid_grant())?;
+        // Serde can deserialize an array into a derived struct positionally.
+        // Enforce object-only JWS here, then parse original bytes again into
+        // typed structures so duplicate and unknown fields are rejected.
+        let shape: serde_json::Value =
+            serde_json::from_slice(&header_bytes).map_err(|_| invalid_grant())?;
+        if !shape.is_object() {
+            return Err(invalid_grant());
+        }
+        let shape: serde_json::Value =
+            serde_json::from_slice(&claims_bytes).map_err(|_| invalid_grant())?;
+        if !shape.is_object()
+            || !shape["extras"].is_object()
+            || !shape["extras"]["rotation"].is_object()
+        {
+            return Err(invalid_grant());
+        }
+        let header: GrantHeader =
+            serde_json::from_slice(&header_bytes).map_err(|_| invalid_grant())?;
+        let claims: GrantClaims =
+            serde_json::from_slice(&claims_bytes).map_err(|_| invalid_grant())?;
         if header.alg != "EdDSA"
             || header.typ != "aunsorm-managed-pq+jwt"
             || header.kid != self.kid
