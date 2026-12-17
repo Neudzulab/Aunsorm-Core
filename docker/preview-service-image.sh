@@ -86,6 +86,16 @@ if [ "$ready" != true ]; then
   echo "Preview $service did not pass its internal health check" >&2
   exit 1
 fi
+# License and attribution are distribution payload, not only checkout metadata.
+for notice in LICENSE NOTICE licenses/Apache-2.0.txt; do
+  expected_notice=$(git show "$commit:$notice" | sha256sum)
+  bundled_notice=$(docker exec "$cid" sha256sum "/usr/share/doc/aunsorm/${notice##*/}")
+  if [ "${bundled_notice%% *}" != "${expected_notice%% *}" ]; then
+    echo "Preview notice did not match the source commit: $notice" >&2
+    exit 1
+  fi
+done
+echo "Preview license and notices verified: $service"
 docker stop --time 10 "$cid" >/dev/null
 cid=
 echo "Preview health passed: $service"

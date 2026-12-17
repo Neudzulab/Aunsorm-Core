@@ -1,0 +1,53 @@
+name: License metadata
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - LICENSE
+      - NOTICE
+      - licensing/**
+      - licenses/**
+      - '**/Cargo.toml'
+      - .github/workflows/license-metadata.yml
+  push:
+    branches: [main]
+    paths:
+      - LICENSE
+      - NOTICE
+      - licensing/**
+      - licenses/**
+      - '**/Cargo.toml'
+      - .github/workflows/license-metadata.yml
+permissions:
+  contents: read
+jobs:
+  source-license:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Verify official first-party text and upstream notices
+        run: |
+          printf '%s  LICENSE\n' 67530f8e9adfcc5d2e9d72b804500cebb7472ff84c34a6729a80a2a9be901ee6 | sha256sum -c -
+          test -s NOTICE
+          test -s licenses/Apache-2.0.txt
+          test -s tools/pqc-provider-probe/tests/vectors/NIST-NOTICE.md
+      - name: Check workspace crate license metadata
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo +1.100.1 metadata --offline --locked --no-deps --format-version 1 > "$RUNNER_TEMP/aunsorm-metadata.json"
+          python3 - "$RUNNER_TEMP/aunsorm-metadata.json" <<'PY'
+          import json, sys
+          from pathlib import Path
+          packages = json.loads(Path(sys.argv[1]).read_text())["packages"]
+          assert packages, "no workspace packages"
+          for package in packages:
+              manifest = Path(package["manifest_path"])
+              license_file = package["license_file"]
+              assert package["license"] is None, package["name"]
+              assert license_file, package["name"]
+              assert (manifest.parent / license_file).resolve() == Path("LICENSE").resolve(), package["name"]
+          print(f"Verified license-file metadata for {len(packages)} workspace crates")
+          PY

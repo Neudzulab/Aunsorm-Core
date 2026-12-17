@@ -1,0 +1,15 @@
+Aunsorm Core — attribution and third-party materials
+
+First-party distribution terms are in LICENSE. Earlier copies distributed
+under Apache-2.0 retain those terms; see licenses/Apache-2.0.txt for the
+preserved Apache text and attribution. The later release's terms do not
+override third-party licenses.
+
+The selected NIST ACVP test vectors under
+tools/pqc-provider-probe/tests/vectors/ have upstream provenance and terms
+recorded in that directory's README.md and NIST-NOTICE.md. They are not
+relicensed under the Core license.
+
+Linked dependencies, vendored data, and base-image packages retain their
+own attribution and license terms. Inspect the actual artifact and its
+required notices before distributing it.
