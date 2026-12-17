@@ -149,7 +149,7 @@ jobs:
           cargo +1.100.1 test --locked -p aunsorm-kms --no-default-features
           cargo +1.100.1 test --locked -p aunsorm-kms --no-default-features --features kms-mlkem-seed
           cargo +1.100.1 test --locked -p aunsorm-kms --no-default-features --features kms-mlkem-packet protected_mlkem_seed_local_backend
-          CARGO_BUILD_JOBS=2 cargo +1.100.1 test --locked -p aunsorm-kms --no-default-features --features kms-managed-pq protected_mlkem_seed_local_backend
+          CARGO_BUILD_JOBS=2 cargo +1.100.1 test --locked -p aunsorm-kms --no-default-features --features kms-managed-pq
           cargo +1.100.1 tree --locked -p aunsorm-kms --no-default-features --features kms-mlkem-packet --edges normal,build,dev --prefix none > kms-packet-deps.txt
           grep -q '^ml-kem ' kms-packet-deps.txt
           if grep -q '^pqcrypto-mlkem ' kms-packet-deps.txt; then exit 1; fi
