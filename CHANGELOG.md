@@ -8,6 +8,12 @@ for existing changes and attributions.
 ## Unreleased
 
 ### Added
+- `aunsorm-kms`: opt-in `kms-mlkem-seed-provision` feature with
+  `KmsClient::provision_mlkem_seed`. It generates a new ML-KEM seed in process,
+  wraps it with the local `mlkem-seed-wrap` key into the existing 92-byte record
+  and returns only the record, public key and `sha256:` key reference
+  (`mlkem_public_key_ref`). The raw seed is never returned. Existing read APIs
+  are unchanged.
 - `aunsorm-jwt`: ML-DSA-65 (FIPS 204) JWS signing and verification
   (`MlDsa65KeyPair`, `JwtSigner::new_ml_dsa_65`, `VerificationKey`, `AKP` JWKs).
   Verifiers accept Ed25519 and ML-DSA-65 keys together and bind each key to its

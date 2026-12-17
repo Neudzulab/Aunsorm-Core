@@ -149,6 +149,28 @@ The local JSON store is not an HSM.
 Validation: `cargo test --locked -p aunsorm-kms --features kms-mlkem-seed`.
 
 
+### Protected ML-KEM seed provisioning
+
+Enable `kms-mlkem-seed-provision` to use `KmsClient::provision_mlkem_seed`.
+It generates a fresh ML-KEM seed inside the process with the sealed native
+RNG, wraps it with the installation's local `mlkem-seed-wrap` key named by
+`MlKemSeedContext::wrapping_key_id`, reopens the result and returns a
+`ProvisionedMlKemSeed`: the existing 92-byte version-one record (bound to
+tenant, recipient, wrapping key, generation and public key), the public key and
+`key_ref()` = `sha256:` + lowercase hex SHA-256 of the encoded public key
+(`mlkem_public_key_ref`). The raw seed is never returned, logged or written;
+it only exists in zeroizing memory during the call. Nothing is written to the
+store, so the caller persists the record.
+
+This API does not choose the current generation, authorize writes or reserve
+generation numbers. The caller must keep generations strictly increasing and
+never provision the same number twice. Each record uses a random 96-bit nonce,
+so keep the number of records per wrapping key small. Generic `aes256-wrap`
+entries cannot provision. Existing read APIs are unchanged.
+
+Validation: `cargo test --locked -p aunsorm-kms --no-default-features --features kms-managed-pq,kms-mlkem-seed-provision provisioned_`.
+
+
 ### Experimental one-shot packet reader
 
 Enable `kms-mlkem-packet` to use `KmsClient::decrypt_mlkem_seed_packet`.

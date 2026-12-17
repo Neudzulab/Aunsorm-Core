@@ -77,6 +77,8 @@ pub use config::{Pkcs11BackendConfig, Pkcs11KeyConfig};
 pub use error::{KmsError, Result};
 #[cfg(feature = "kms-mlkem-seed")]
 pub use mlkem_seed::MlKemSeedContext;
+#[cfg(feature = "kms-mlkem-seed-provision")]
+pub use mlkem_seed::{mlkem_public_key_ref, ProvisionedMlKemSeed};
 // pub use rng::{create_aunsorm_rng, AunsormNativeRng}; // Now re-exported from aunsorm-core above
 pub use rotation::{RotationEvent, RotationPolicy};
 

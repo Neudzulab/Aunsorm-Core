@@ -19,6 +19,8 @@ default = []
 "kms-azure" = ["dep:reqwest", "dep:url", "dep:tracing"]
 "kms-pkcs11" = ["dep:cryptoki"]
 kms-mlkem-seed = ["dep:aunsorm-pqc"]
+# Yerelde yeni ML-KEM tohumu üretip `mlkem-seed-wrap` ile sarar (ham tohum dışarı çıkmaz).
+kms-mlkem-seed-provision = ["kms-mlkem-seed"]
 kms-mlkem-packet = ["kms-mlkem-seed", "dep:aunsorm-packet"]
 kms-managed-pq = ["kms-mlkem-packet"]
 kms-seed-reservation = ["dep:rusqlite"]

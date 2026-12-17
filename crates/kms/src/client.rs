@@ -601,6 +601,37 @@ impl KmsClient {
             .open_mlkem_seed(record, expected, expected_public)
     }
 
+    /// Generate a new ML-KEM seed inside this process and wrap it with the
+    /// local `mlkem-seed-wrap` key named by `context.wrapping_key_id`.
+    ///
+    /// The seed comes from the sealed native RNG, exists only in zeroizing
+    /// memory during this call and is never returned, logged or persisted.
+    /// The result carries the 92-byte record bound to tenant, recipient,
+    /// wrapping key, generation and public key, the public key and its
+    /// `sha256:` key reference. The record is reopened before it is returned.
+    /// Nothing is written to the store; the caller persists the record.
+    ///
+    /// This does not decide which generation is current, authorize a write,
+    /// or reserve the generation number: the caller must enforce its own
+    /// monotonic generation policy and never provision one number twice.
+    /// Each record uses a fresh random 96-bit nonce, so keep the number of
+    /// records per wrapping key small (well below 2^32).
+    ///
+    /// ```no_run
+    /// # use aunsorm_kms::{KmsClient, MlKemSeedContext, Result};
+    /// fn provision(kms: &KmsClient, next: &MlKemSeedContext) -> Result<String> {
+    ///     let created = kms.provision_mlkem_seed(next)?;
+    ///     Ok(created.key_ref().to_owned())
+    /// }
+    /// ```
+    #[cfg(feature = "kms-mlkem-seed-provision")]
+    pub fn provision_mlkem_seed(
+        &self,
+        context: &crate::MlKemSeedContext,
+    ) -> Result<crate::ProvisionedMlKemSeed> {
+        self.require_local()?.provision_mlkem_seed(context)
+    }
+
     /// Decrypt an experimental KEM-bound one-shot packet with a protected
     /// local ML-KEM seed. The prepared key is not returned to the caller.
     ///
