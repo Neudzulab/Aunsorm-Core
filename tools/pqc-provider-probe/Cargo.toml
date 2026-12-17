@@ -3,6 +3,7 @@ name = "aunsorm-pqc-provider-probe"
 version = "0.0.0"
 edition = "2021"
 rust-version = "1.89"
+license-file = "../../LICENSE"
 publish = false
 
 # Independent evaluation graph; do not change the production workspace lock.

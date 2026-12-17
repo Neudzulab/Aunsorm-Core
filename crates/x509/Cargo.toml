@@ -2,7 +2,7 @@
 name = "aunsorm-x509"
 version = "0.5.0"
 edition = "2021"
-license = "Apache-2.0"
+license-file.workspace = true
 description = "Ed25519 and RSA X.509 utilities with calibration bindings for Aunsorm"
 rust-version.workspace = true
 readme = "README.md"

@@ -40,7 +40,7 @@ See [GitHub Actions](https://github.com/Neudzulab/Aunsorm-Core/actions) for buil
 
 ## Repository and license
 
-Aunsorm Core is the new public source repository. [Aunsorm Security Platform](https://github.com/Neudzulab/Aunsorm-Security-Platform) keeps the earlier Git history and [previous releases](https://github.com/Neudzulab/Aunsorm-Security-Platform/releases). Existing installation and dependency URLs have not been redirected by this change. The code remains under the [Apache License 2.0](LICENSE).
+Aunsorm Core is the new public source repository. [Aunsorm Security Platform](https://github.com/Neudzulab/Aunsorm-Security-Platform) keeps the earlier Git history and [previous releases](https://github.com/Neudzulab/Aunsorm-Security-Platform/releases). Existing installation and dependency URLs have not been redirected by this change. This version of Aunsorm Core is source-available under the [PolyForm Shield License 1.0.0](LICENSE), not OSI-approved open source. Noncompeting business use is permitted under the license terms. Copies previously distributed under Apache 2.0 retain those terms. See [NOTICE](NOTICE) for material with separate upstream terms.
 
 **Türkçe özet:** Aunsorm Core, dosya ve veri paketlerini şifrelemek, anahtarları yönetmek ve JWT/sertifika işlemleri yapmak için kullanılan Rust araç takımıdır. Yukarıdaki komutlarla sunucu kurmadan başlayabilirsin. ML-KEM desteği deneysel ve isteğe bağlıdır; mevcut oturumları kendiliğinden post-kuantum korumalı yapmaz.
 
