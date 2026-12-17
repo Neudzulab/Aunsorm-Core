@@ -35,6 +35,8 @@ mod error;
 #[cfg(feature = "kms-gcp")]
 mod gcp;
 mod local;
+#[cfg(feature = "kms-managed-pq")]
+pub mod managed_packet;
 #[cfg(feature = "kms-mlkem-seed")]
 mod mlkem_seed;
 #[cfg(feature = "kms-pkcs11")]

@@ -20,6 +20,7 @@ default = []
 "kms-pkcs11" = ["dep:cryptoki"]
 kms-mlkem-seed = ["dep:aunsorm-pqc"]
 kms-mlkem-packet = ["kms-mlkem-seed", "dep:aunsorm-packet"]
+kms-managed-pq = ["kms-mlkem-packet"]
 
 [dependencies]
 aunsorm-core = { path = "../core", version = "0.5" }

@@ -1393,3 +1393,172 @@ fn checkpointed_local_restore_checks_independent_authority_and_generation() {
         .unwrap();
     assert_ne!(client.key_kid(&descriptor).unwrap(), before);
 }
+
+#[cfg(feature = "kms-managed-pq")]
+#[test]
+fn managed_pq_packet_accepts_case_grant_and_preserves_historical_reads() {
+    use aunsorm_pqc::experimental_mlkem::NativeRngBridge;
+    use rand_core::RngCore;
+    use zeroize::Zeroizing;
+
+    use crate::{MlKemSeedContext, SeedAlgorithm, SeedKey};
+
+    let mut rng = NativeRngBridge::try_new().unwrap();
+    let mut native = crate::AunsormNativeRng::try_new().unwrap();
+    let mut wrapping_key = Zeroizing::new([0_u8; 32]);
+    native.try_fill_bytes(&mut wrapping_key[..]).unwrap();
+    let (_file, client) = local_seed_store_fixture("mlkem-seed-wrap", &wrapping_key[..], true);
+    let seed = MlKemSeedContext {
+        tenant_id: [1; 16],
+        recipient_id: [2; 16],
+        wrapping_key_id: [3; 16],
+        generation: 7,
+        algorithm: SeedAlgorithm::MlKem768,
+    };
+    let key = SeedKey::generate(seed.algorithm, &mut rng).unwrap();
+    let public = key.public_key();
+    let record = seal_seed_fixture(&key, &seed, &public, 1, &wrapping_key[..], &mut native);
+    exercise_managed_packet(&client, &record, &seed, &public);
+}
+
+#[cfg(feature = "kms-managed-pq")]
+fn exercise_managed_packet(
+    client: &KmsClient,
+    seed_record: &[u8; 92],
+    seed: &crate::MlKemSeedContext,
+    public_key: &[u8],
+) {
+    use crate::managed_packet::{
+        open_managed_packet, seal_managed_packet, ManagedPacketScope, ManagedWriteGrant,
+    };
+    use aunsorm_core::{calibration::calib_from_text, salts::Salts, KdfPreset, KdfProfile};
+    use aunsorm_packet::{AeadAlgorithm, DecryptParams, EncryptParams};
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../tests/fixtures/managed_pq_case_v2.json")).unwrap();
+    let expected = &fixture["expected_binding"];
+    let binding = |key: &str| expected[key].as_str().unwrap();
+    let verifier_bytes = hex::decode(fixture["public_key_hex"].as_str().unwrap()).unwrap();
+    let verifier = VerifyingKey::from_bytes(&verifier_bytes.try_into().unwrap()).unwrap();
+    let calibration_sha256: [u8; 32] = hex::decode(binding("calibration_sha256"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let scope = ManagedPacketScope {
+        application: binding("application"),
+        deployment: binding("deployment"),
+        license_id: binding("license_id"),
+        calibration_sha256: &calibration_sha256,
+        key_ref: binding("key_ref"),
+        seed,
+        public_key,
+        seed_record,
+    };
+    assert_eq!(expected["generation"].as_u64(), Some(seed.generation));
+    let grant = ManagedWriteGrant {
+        compact_jws: fixture["jws"].as_str().unwrap(),
+        verifying_key: &verifier,
+        issuer: binding("issuer"),
+        kid: binding("kid"),
+        now: fixture["now"].as_u64().unwrap(),
+    };
+    let (calibration, _) = calib_from_text(b"fixture-org-salt", "managed packet").unwrap();
+    let salts = Salts::new(vec![1; 16], vec![2; 16], vec![3; 16]).unwrap();
+    let profile = KdfProfile::preset(KdfPreset::Low);
+    let write = EncryptParams {
+        password: "test fixture password",
+        password_salt: b"fixture-password",
+        calibration: &calibration,
+        salts: &salts,
+        aad: b"row:42 sender:1 recipient:2",
+        plaintext: b"synthetic managed record",
+        profile,
+        algorithm: AeadAlgorithm::AesGcm,
+        kem: None,
+        strict: true,
+    };
+    let packet = seal_managed_packet(client, &scope, &grant, &write).unwrap();
+    assert_managed_grant_bounds(client, &scope, &grant, &write, &fixture);
+
+    let read = DecryptParams {
+        password: write.password,
+        password_salt: write.password_salt,
+        calibration: &calibration,
+        salts: &salts,
+        aad: write.aad,
+        strict: true,
+        profile,
+        packet: &packet,
+    };
+    assert_eq!(
+        open_managed_packet(client, &scope, &read).unwrap(),
+        write.plaintext
+    );
+    let wrong_row = DecryptParams {
+        aad: b"row:43 sender:1 recipient:2",
+        ..read
+    };
+    assert!(open_managed_packet(client, &scope, &wrong_row).is_err());
+    let wrong_recipient = DecryptParams {
+        aad: b"row:42 sender:1 recipient:3",
+        ..read
+    };
+    assert!(open_managed_packet(client, &scope, &wrong_recipient).is_err());
+    let mismatched_seed = crate::MlKemSeedContext {
+        recipient_id: [99; 16],
+        ..*seed
+    };
+    let wrong_kms_recipient = ManagedPacketScope {
+        seed: &mismatched_seed,
+        ..scope
+    };
+    assert!(open_managed_packet(client, &wrong_kms_recipient, &read).is_err());
+    let corrupt = DecryptParams {
+        packet: "not-a-packet",
+        ..read
+    };
+    assert!(open_managed_packet(client, &scope, &corrupt).is_err());
+    let wrong_scope = ManagedPacketScope {
+        deployment: "another-deployment",
+        ..scope
+    };
+    assert!(open_managed_packet(client, &wrong_scope, &read).is_err());
+    assert!(seal_managed_packet(client, &wrong_scope, &grant, &write).is_err());
+    let other_issuer = SigningKey::from_bytes(&[18; 32]).verifying_key();
+    let wrong_signature_key = ManagedWriteGrant {
+        verifying_key: &other_issuer,
+        ..grant
+    };
+    assert!(seal_managed_packet(client, &scope, &wrong_signature_key, &write).is_err());
+}
+
+#[cfg(feature = "kms-managed-pq")]
+fn assert_managed_grant_bounds(
+    client: &KmsClient,
+    scope: &crate::managed_packet::ManagedPacketScope<'_>,
+    grant: &crate::managed_packet::ManagedWriteGrant<'_>,
+    write: &aunsorm_packet::EncryptParams<'_>,
+    fixture: &serde_json::Value,
+) {
+    use crate::managed_packet::{seal_managed_packet, ManagedWriteGrant};
+
+    let epoch = ManagedWriteGrant {
+        compact_jws: fixture["epoch_jws"].as_str().unwrap(),
+        now: 0,
+        ..*grant
+    };
+    assert!(seal_managed_packet(client, scope, &epoch, write).is_ok());
+    let signed_array_cases = fixture["signed_array_cases"].as_array().unwrap();
+    assert_eq!(signed_array_cases.len(), 4);
+    for malformed in signed_array_cases {
+        let malformed = ManagedWriteGrant {
+            compact_jws: malformed.as_str().unwrap(),
+            ..*grant
+        };
+        assert!(seal_managed_packet(client, scope, &malformed, write).is_err());
+    }
+    let expired = ManagedWriteGrant {
+        now: grant.now + 86_400,
+        ..*grant
+    };
+    assert!(seal_managed_packet(client, scope, &expired, write).is_err());
+}
