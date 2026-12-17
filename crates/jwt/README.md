@@ -50,9 +50,12 @@ curl -X POST http://${HOST:-localhost}:50011/oauth/token \
 `alg: "ML-DSA-65"` (FIPS 204, RustCrypto `ml-dsa`), signing the JWS signing
 input with an empty context using the hedged (randomized) variant of ML-DSA.Sign.
 Keys come from a 32-byte seed (`MlDsa65KeyPair::from_seed`) or from
-`AunsormNativeRng` (`generate`). The JWK follows the IETF "ML-DSA for JOSE and
-COSE" draft: `kty: "AKP"`, `alg: "ML-DSA-65"`, `pub` (base64url of the
-1952-byte public key); signatures are 3309 bytes, so a token is about 4.5 KB.
+`AunsormNativeRng` (`generate`). Public ML-DSA-65 JWKs use the public-key
+encoding fields defined in [RFC 9964 §3](https://www.rfc-editor.org/rfc/rfc9964.html#section-3):
+`kty: "AKP"` identifies the key type, `alg: "ML-DSA-65"` identifies the
+algorithm, and `pub` contains the base64url-encoded 1952-byte public key.
+Public JWKs do not contain `priv`. Signatures are 3309 bytes, so a token is
+about 4.5 KB.
 
 `JwtVerifier` accepts Ed25519 and ML-DSA-65 keys together (`new` with any
 `Into<VerificationKey>`, or `from_jwks`). The key decides the algorithm: a
