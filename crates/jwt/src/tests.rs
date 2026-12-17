@@ -839,7 +839,8 @@ fn ml_dsa_65_signing_is_hedged_and_clone_keeps_key() {
     let public = key.public_key();
     assert!(public.verify(message, &first));
     assert!(public.verify(message, &second));
-    assert_eq!(key.clone().public_key().to_bytes(), public.to_bytes());
+    let cloned = key.clone();
+    assert_eq!(cloned.public_key().to_bytes(), key.public_key().to_bytes());
 }
 
 #[test]
@@ -857,7 +858,7 @@ fn ml_dsa_65_rejects_wrong_signature_lengths() {
         parts[1],
         encode_segment(&sig[..sig.len() - 1])
     );
-    let mut longer = sig.clone();
+    let mut longer = sig;
     longer.push(0);
     let long = format!("{}.{}.{}", parts[0], parts[1], encode_segment(&longer));
     for bad in [short, long] {

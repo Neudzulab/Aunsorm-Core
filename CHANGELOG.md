@@ -16,8 +16,9 @@ for existing changes and attributions.
   (32 bytes, base64) publishes it in `/.well-known/jwks.json` and lets
   `/security/jwt-verify` and the other verifiers accept it;
   `AUNSORM_JWT_SIGNING_ALG=ML-DSA-65` signs new tokens with it (always
-  requires the seed, which every Aunsorm service must share); `AUNSORM_JWT_MLDSA_KID` names it (default
-  `<kid>-mldsa65`). Without these variables nothing changes.
+  requires the seed, which every Aunsorm service must share);
+  `AUNSORM_JWT_MLDSA_KID` names it (default `<kid>-mldsa65`). Both keys are
+  recorded in key transparency. Without these variables nothing changes.
 
 ### Changed
 - `aunsorm-jwt`: `JwtSigner::key_pair` returns `Option<&Ed25519KeyPair>`; `Jwk`

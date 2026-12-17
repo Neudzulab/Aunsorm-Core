@@ -193,6 +193,23 @@ jobs:
           cargo +1.100.1 test --locked -p aunsorm-cli --features experimental-receive-checkpoint receive_checkpoint
           cargo +1.100.1 test --locked -p aunsorm-cli --features experimental-receive-checkpoint --lib receive_outbox
 
+  cli-snapshot-windows:
+    name: CLI ratchet snapshot persistence (Windows)
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Verify snapshot creation and atomic replacement on Windows
+        env:
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.100.1 test --locked -p aunsorm-cli --bin aunsorm-cli ratchet_state_is_persisted
+
   workspace-scope:
     name: Workspace change scope
     runs-on: ubuntu-24.04
