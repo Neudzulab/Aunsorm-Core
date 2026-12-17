@@ -21,6 +21,7 @@ default = []
 kms-mlkem-seed = ["dep:aunsorm-pqc"]
 kms-mlkem-packet = ["kms-mlkem-seed", "dep:aunsorm-packet"]
 kms-managed-pq = ["kms-mlkem-packet"]
+kms-seed-reservation = ["dep:rusqlite"]
 
 [dependencies]
 aunsorm-core = { path = "../core", version = "0.5" }
@@ -43,6 +44,9 @@ url = { version = "2.5", optional = true }
 tracing = { version = "0.1", default-features = false, features = ["std"], optional = true }
 cryptoki = { version = "0.6", optional = true }
 time = { version = "0.3", default-features = false, features = ["std", "formatting", "parsing"] }
+
+[target.'cfg(unix)'.dependencies]
+rusqlite = { version = "=0.41.1", default-features = false, features = ["bundled"], optional = true }
 
 [dev-dependencies]
 tempfile = "3"

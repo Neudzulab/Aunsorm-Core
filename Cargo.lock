@@ -426,6 +426,7 @@ dependencies = [
  "hkdf",
  "rand_core 0.6.4",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",

@@ -49,6 +49,8 @@ mod pkcs11_point;
 mod wrapped_seed;
 // mod rng; // DEPRECATED: Use aunsorm-core::AunsormNativeRng instead
 mod rotation;
+#[cfg(all(unix, feature = "kms-seed-reservation"))]
+pub mod seed_reservation;
 mod util;
 
 // Re-export sealed RNG from aunsorm-core
