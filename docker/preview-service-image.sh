@@ -122,6 +122,16 @@ if [ "$ready" != true ]; then
   echo "Preview $service did not pass its internal health check" >&2
   exit 1
 fi
+if [ "$service" = clock ] && ! docker exec "$cid" sh -ec '
+  test "$(id -u)" = 10117
+  test "$(stat -c %a /usr/share/doc/aunsorm)" = 755
+  for notice in LICENSE NOTICE Apache-2.0.txt; do
+    test "$(stat -c %a "/usr/share/doc/aunsorm/$notice")" = 644
+  done
+'; then
+  echo 'Clock preview must read its notices as UID 10117 with public document modes' >&2
+  exit 1
+fi
 # License and attribution are distribution payload, not only checkout metadata.
 for notice in LICENSE NOTICE licenses/Apache-2.0.txt; do
   expected_notice=$(git show "$commit:$notice" | sha256sum)
