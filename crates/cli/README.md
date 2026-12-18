@@ -169,3 +169,40 @@ cargo run -p aunsorm-cli -- validate-endpoints \
 Komut otomatik olarak OpenAPI, sitemap ve HTML kaynaklarını tarayıp uçları
 toplar, güvenli metodları çağırır ve başarısızlıkları Markdown/JSON olarak
 raporlar. Allowlist dosyası bilinen hataları toleranslı hale getirir.
+
+### Offline Calibration V2 assertion issuance (opt-in, Linux)
+
+A separately provisioned operator can sign a V2 context assertion, without
+running a service or putting seed, note or salt bytes in the command line:
+
+```sh
+cargo +1.100.1 run --locked -p aunsorm-cli --features calibration-v2-issuer -- \
+  calib issue-v2-context --policy-file /private/issuer-policy.json \
+  --signing-key-file /private/issuer.seed --output /private/new-context.jwt
+```
+
+The operator-owned JSON policy has exactly these fields:
+
+- `schema`: `aunsorm-calibration-v2-issuer/v1`.
+- `issuer`, `tenant`, `key_id`: exact provisioned issuer identity, canonical
+  unpadded Base64URL tenant bytes and dedicated Ed25519 key identifier.
+- `issuer_key_sha256`: trusted lowercase hex SHA-256 of the 32 raw Ed25519
+  public-key bytes. Provision independently of the seed and returned assertion.
+- `organization_salt_file`, `calibration_note_file`: absolute paths to the
+  standard Base64 organization salt and UTF-8 note.
+- `lifetime_secs`: whole seconds in 1–3600.
+
+Keep these inputs and the raw 32-byte seed in protected operator-owned
+directories. Files must be private (0400 or 0600) and regular, with no
+symbolic or hard-link aliases. Parent paths must be controlled by the
+operator. Use a dedicated reliably provisioned issuer key; never reuse a
+Case-grant, clock, or interactive JWT signing key. The output directory must
+be private and operator-owned. The command emits no token to stdout and will
+not replace an existing output. Verify the result separately with
+`calib verify-v2-context`, the independently distributed public JWK, and
+`--issuer-key-sha256`.
+
+This command trusts local operator configuration and the local system time.
+It is not customer self-service, a trust-anchor installation, a Case grant,
+an enrollment endpoint, an attested clock, or proof of production authority.
+It does not activate Calibration V2 for sessions or packets.

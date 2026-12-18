@@ -9,6 +9,7 @@ publish = false
 
 [features]
 default = []
+calibration-v2-issuer = ["dep:rustix"]
 aes-siv = ["aunsorm-packet/aes-siv"]
 experimental-receive-checkpoint = ["dep:aes-siv", "dep:rustix", "dep:subtle"]
 

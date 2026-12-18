@@ -12,6 +12,11 @@ homepage.workspace = true
 keywords = ["kms", "key-management", "cryptography", "security", "hsm"]
 categories = ["cryptography", "authentication"]
 
+[[bin]]
+name = "aunsorm-managed-bridge"
+path = "src/bin/managed_bridge.rs"
+required-features = ["managed-bridge"]
+
 [features]
 default = []
 # Sağlayıcı bayrakları ilgili bağımlılıkları etkinleştirir.
@@ -23,6 +28,7 @@ kms-mlkem-seed = ["dep:aunsorm-pqc"]
 kms-mlkem-seed-provision = ["kms-mlkem-seed"]
 kms-mlkem-packet = ["kms-mlkem-seed", "dep:aunsorm-packet"]
 kms-managed-pq = ["kms-mlkem-packet"]
+managed-bridge = ["kms-managed-pq"]
 kms-seed-reservation = ["dep:rusqlite"]
 
 [dependencies]

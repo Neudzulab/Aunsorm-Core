@@ -152,6 +152,7 @@ jobs:
           CARGO_BUILD_JOBS=2 cargo +1.100.1 test --locked -p aunsorm-kms --no-default-features --features kms-managed-pq,kms-mlkem-seed-provision provisioned_
           cargo +1.100.1 test --locked -p aunsorm-kms --no-default-features --features kms-mlkem-packet protected_mlkem_seed_local_backend
           CARGO_BUILD_JOBS=2 cargo +1.100.1 test --locked -p aunsorm-kms --no-default-features --features kms-managed-pq
+          CARGO_BUILD_JOBS=2 cargo +1.100.1 test --locked -p aunsorm-kms --no-default-features --features managed-bridge,kms-mlkem-seed-provision --test managed_bridge_cli
           CARGO_BUILD_JOBS=2 cargo +1.100.1 test --locked -p aunsorm-kms --no-default-features --features kms-seed-reservation seed_reservation::tests
           CARGO_BUILD_JOBS=2 cargo +1.100.1 test --locked -p aunsorm-kms --no-default-features --features kms-mlkem-seed,kms-seed-reservation local_seed_rotation_rehearsal_reopens_both_generations
           cargo +1.100.1 tree --locked -p aunsorm-kms --no-default-features --features kms-mlkem-packet --edges normal,build,dev --prefix none > kms-packet-deps.txt
@@ -164,7 +165,7 @@ jobs:
           cargo +1.100.1 clippy --locked -p aunsorm-kms --all-targets --no-default-features -- -D warnings
           cargo +1.100.1 clippy --locked -p aunsorm-kms --all-targets --no-default-features --features kms-mlkem-seed -- -D warnings
           cargo +1.100.1 clippy --locked -p aunsorm-kms --all-targets --no-default-features --features kms-mlkem-packet -- -D warnings
-          cargo +1.100.1 clippy --locked -p aunsorm-kms --all-targets --no-default-features --features kms-managed-pq,kms-mlkem-seed-provision -- -D warnings
+          CARGO_BUILD_JOBS=2 cargo +1.100.1 clippy --locked -p aunsorm-kms --all-targets --no-default-features --features managed-bridge,kms-mlkem-seed-provision -- -D warnings
 
   legacy-jwe-regressions:
     name: Legacy JWE retirement and token compatibility
@@ -369,6 +370,7 @@ jobs:
           cargo +1.100.1 test --locked -p aunsorm-core --test calibration_v2_research
           cargo +1.89.0 test --locked -p aunsorm-jwt --no-default-features --lib calibration_v2::tests
           cargo +1.100.1 test --locked -p aunsorm-jwt --no-default-features --lib calibration_v2::tests
+          CARGO_BUILD_JOBS=2 cargo +1.100.1 test --locked -p aunsorm-cli --features calibration-v2-issuer --test calibration_v2_issuer --test calibration_v2_policy
       - name: Check salt decoding invariants
         run: |
           cargo +1.89.0 test --locked -p aunsorm-core --lib salts::tests
