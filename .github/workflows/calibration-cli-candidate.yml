@@ -1,0 +1,45 @@
+name: Calibration CLI Linux candidate
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/calibration-cli-candidate.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  candidate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      SOURCE_REVISION: '55da1bee00823233fefbb0df04687558657592e9'
+      RUST_VERSION: '1.100.1'
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ env.SOURCE_REVISION }}
+          persist-credentials: false
+      - name: Test and package the pinned Linux x86_64 CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"
+          test "$(uname -m)" = x86_64
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          cargo +"$RUST_VERSION" test --locked --release -p aunsorm-cli --features calibration-v2-issuer --test calibration_v2_policy --test calibration_v2_issuer
+          cargo +"$RUST_VERSION" build --locked --release -p aunsorm-cli --bin aunsorm-cli --features calibration-v2-issuer
+          mkdir -p "$RUNNER_TEMP/calibration-cli"
+          out="$RUNNER_TEMP/calibration-cli"
+          install -m 0755 target/release/aunsorm-cli "$out/aunsorm-cli"
+          "$out/aunsorm-cli" calib verify-v2-context --help >/dev/null
+          "$out/aunsorm-cli" calib --help > "$out/calibration-help.txt"
+          install -m 0644 LICENSE NOTICE "$out/"
+          install -m 0644 licenses/Apache-2.0.txt "$out/"
+          printf 'revision=%s\nplatform=linux/amd64\nrust=%s\nbuild_runner=ubuntu-24.04\n' "$SOURCE_REVISION" "$RUST_VERSION" > "$out/BUILD-INFO"
+          (cd "$out" && sha256sum aunsorm-cli BUILD-INFO LICENSE NOTICE Apache-2.0.txt calibration-help.txt > SHA256SUMS && sha256sum -c SHA256SUMS && cat SHA256SUMS)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: calibration-cli-${{ env.SOURCE_REVISION }}-linux-amd64
+          path: ${{ runner.temp }}/calibration-cli/
+          if-no-files-found: error
+          retention-days: 7
