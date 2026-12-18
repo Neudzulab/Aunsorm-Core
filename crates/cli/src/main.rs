@@ -34,6 +34,8 @@ use ureq::{Agent, Error as UreqError};
 use url::Url;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
+#[cfg(all(target_os = "linux", feature = "calibration-v2-issuer"))]
+mod calibration_v2_issuer;
 mod calibration_v2_policy;
 mod ratchet_root_file;
 mod ratchet_snapshot;
@@ -305,6 +307,9 @@ enum CalibCommands {
     /// Deneysel: imzalı V2 bağlam beyanını doğrula; mevcut protokolü değiştirmez
     #[command(name = "verify-v2-context")]
     VerifyV2Context(calibration_v2_policy::Args),
+    /// Issue a scoped V2 assertion offline from private operator files
+    #[cfg(all(target_os = "linux", feature = "calibration-v2-issuer"))]
+    IssueV2Context(calibration_v2_issuer::Args),
     /// Kalibrasyon metninden deterministik parametre üret
     Inspect(CalibInspectArgs),
     /// Koordinat kimliğini ve değerini türet
@@ -2238,6 +2243,8 @@ fn handle_peek(args: &PeekArgs) -> CliResult<()> {
 fn handle_calib(command: CalibCommands) -> CliResult<()> {
     match command {
         CalibCommands::VerifyV2Context(args) => calibration_v2_policy::verify(&args),
+        #[cfg(all(target_os = "linux", feature = "calibration-v2-issuer"))]
+        CalibCommands::IssueV2Context(args) => calibration_v2_issuer::issue(&args),
         CalibCommands::Inspect(args) => handle_calib_inspect(&args),
         CalibCommands::DeriveCoord(args) => handle_calib_coord(&args),
         CalibCommands::Fingerprint(args) => handle_calib_fingerprint(&args),
