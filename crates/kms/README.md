@@ -214,3 +214,53 @@ The authority must not be one of the current store's restore approval keys.
 The existing bound multi-party approval is still required, and the restore
 must commit before both deadlines. Keep the current generation in an external
 recovery authority; this client does not persist it or consume checkpoints.
+
+### Local managed bridge status (opt-in)
+
+Build separately with the repository's pinned stable toolchain:
+
+```sh
+cargo +1.100.1 build --locked -p aunsorm-kms --no-default-features \
+  --features managed-bridge --bin aunsorm-managed-bridge
+aunsorm-managed-bridge capabilities
+aunsorm-managed-bridge status /run/aunsorm/profile.json /run/aunsorm/grant.jws
+```
+
+This is a one-shot status runner, not a network server. It accepts no secret
+arguments and exposes no enrollment, signing, decrypt, seal, mutation or
+fallback command. Its one-line JSON result contains only protocol fields;
+errors go to stderr as fixed messages with a nonzero exit status and no
+successful status report. Grant windows are classified against the local OS
+clock, which this runner does not attest. Even `within_window` is not write
+authority. An `authenticated` KMS result proves the selected protected local
+record opened under the configured custody, not that it is the latest record.
+
+Keep the trusted profile and referenced paths in operator-owned, read-only
+mounts, separate from the independently signed compact Case-compatible grant.
+The profile is selected by local configuration, never by a token or request.
+All six paths (including the two command arguments) must be absolute. The
+profile uses exactly these fields:
+
+- `schema`: `aunsorm-managed-bridge/v1`.
+- `application`, `deployment`, `license_id`: independently provisioned Case
+  identities. The application and deployment use canonical lowercase slugs.
+- `case_issuer`, `case_kid`, `case_ed25519_public_key_hex`: the trusted issuer
+  origin, key ID and exact lowercase hex encoding of 32 raw public-key bytes.
+  Do not take these from the grant.
+- `calibration_sha256`, `key_ref`, `generation`: the 32-byte lowercase hex
+  calibration fingerprint, the provisioned `sha256:` ML-KEM public-key
+  reference and its positive generation.
+- `tenant_id`, `recipient_id`, `wrapping_key_id`: 16-byte lowercase hex
+  local custody IDs.
+- `kms_store`, `kms_store_key`, `mlkem_public_key`, `protected_seed_record`:
+  paths to the Core encrypted JSON store (up to 4 MiB), the exact 32 raw store
+  key bytes, the exact 1184 public-key bytes and the exact 92 protected seed
+  record bytes. These files are not sent over the process boundary.
+
+The grant file holds one compact signed JWS (optional final LF or CRLF).
+There is no dependency on private product repositories, no live issuer lookup,
+and no integration with an application database or session. The existing
+packet permissions and defaults are unchanged. Commercial managed writes
+still need trusted time, current-generation/revocation evidence and an
+application-bound transaction or write fence. No production activation
+or signed release is implied.
