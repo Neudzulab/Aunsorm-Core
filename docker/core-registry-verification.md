@@ -15,3 +15,7 @@ python3 docker/verify-core-registry.py --manifest core-release.json \
 ```
 
 Use lowercase actual GHCR names; placeholders are not pins. On success, the command emits a JSON service-to-digest reference map for later Compose use. It does not pull images, create a Compose deployment, inspect the signed image's architecture, or issue credentials. The signed platform annotation is the publisher assertion. The pinned publication pipeline must verify actual platform/artifacts before signing. Trusted policy must supply the current version/revision; the tool does not maintain a rollback ledger.
+
+## Release CI manifest rendering
+
+`docker/render-core-registry-manifest.py` renders schema 1 deterministically from an explicit registry prefix, version, revision, platform and five `--image SERVICE=REGISTRY_IMAGE@sha256:DIGEST` arguments. Supply exact OCI manifest/image-index digest references obtained from a validated registry publication step. Docker's local image ID and tarball SHA-256 are different identities and must not be used. The renderer does not contact the registry, sign or verify images; its output is an untrusted candidate until checked by the verifier above. It never deploys or publishes.

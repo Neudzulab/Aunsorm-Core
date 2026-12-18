@@ -4,6 +4,8 @@ on:
     paths:
       - 'docker/verify-core-registry.py'
       - 'docker/test_verify_core_registry.py'
+      - 'docker/render-core-registry-manifest.py'
+      - 'docker/test_render_core_registry_manifest.py'
       - '.github/workflows/core-registry-verifier.yml'
 permissions:
   contents: read
@@ -15,3 +17,4 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -m unittest discover -s docker -p test_verify_core_registry.py -v
+      - run: python3 -m unittest discover -s docker -p test_render_core_registry_manifest.py -v
