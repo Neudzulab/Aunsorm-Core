@@ -370,6 +370,7 @@ jobs:
           cargo +1.100.1 test --locked -p aunsorm-core --test calibration_v2_research
           cargo +1.89.0 test --locked -p aunsorm-jwt --no-default-features --lib calibration_v2::tests
           cargo +1.100.1 test --locked -p aunsorm-jwt --no-default-features --lib calibration_v2::tests
+          CARGO_BUILD_JOBS=2 cargo +1.100.1 test --locked -p aunsorm-cli --features calibration-v2-issuer --test calibration_v2_issuer --test calibration_v2_policy
       - name: Check salt decoding invariants
         run: |
           cargo +1.89.0 test --locked -p aunsorm-core --lib salts::tests

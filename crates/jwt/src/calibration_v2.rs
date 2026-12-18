@@ -7,7 +7,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::{Deserialize, Deserializer};
 use zeroize::Zeroizing;
 
-use crate::{Ed25519PublicKey, JwtVerifier, VerificationOptions};
+use crate::{Audience, Claims, Ed25519PublicKey, JwtSigner, JwtVerifier, VerificationOptions};
 
 const AUDIENCE: &str = "urn:aunsorm:calibration:v2:context";
 const MAX_LIFETIME: Duration = Duration::from_secs(3600);
@@ -69,6 +69,58 @@ impl<'a> ExpectedCalibrationV2<'a> {
             subject: URL_SAFE_NO_PAD.encode(tenant),
             context,
         })
+    }
+
+    /// Issue a short-lived assertion with the dedicated Ed25519 signer.
+    ///
+    /// The operator is responsible for independently authorizing its issuer key
+    /// and context and supplying correct time. This grants no bearer privileges.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid lifetime, unsupported or weak signing key, signing
+    /// errors, or failure to independently verify the resulting assertion.
+    pub fn issue_assertion(
+        &self,
+        signer: &JwtSigner,
+        now: SystemTime,
+        lifetime: Duration,
+    ) -> Result<String, CalibrationV2Error> {
+        if lifetime < Duration::from_secs(1)
+            || lifetime > MAX_LIFETIME
+            || lifetime.subsec_nanos() != 0
+        {
+            return Err(CalibrationV2Error::Lifetime);
+        }
+        let expiry = now
+            .checked_add(lifetime)
+            .ok_or(CalibrationV2Error::Lifetime)?;
+        let key = signer
+            .key_pair()
+            .ok_or(CalibrationV2Error::Signature)?
+            .public_key();
+        if key.verifying_key().is_weak() {
+            return Err(CalibrationV2Error::Signature);
+        }
+        let mut claims = Claims::new();
+        claims.issuer = Some(self.issuer.to_owned());
+        claims.subject = Some(self.subject.clone());
+        claims.audience = Some(Audience::Single(AUDIENCE.to_owned()));
+        claims.issued_at = Some(now);
+        claims.not_before = Some(now);
+        claims.expiration = Some(expiry);
+        claims
+            .extras
+            .insert("calibrationVersion".to_owned(), 2.into());
+        claims.extras.insert(
+            "contextCommitment".to_owned(),
+            URL_SAFE_NO_PAD.encode(self.context.commitment()).into(),
+        );
+        let token = signer
+            .sign(&mut claims)
+            .map_err(|_| CalibrationV2Error::Signature)?;
+        self.verify_assertion(&key, &token, now)?;
+        Ok(token)
     }
 
     /// Match a bounded assertion against the locally configured values.
