@@ -17,6 +17,10 @@ RUN useradd --system --uid 10117 aunsorm-clock
 WORKDIR /srv
 COPY --from=builder /build/target/release/aunsorm-clock /usr/local/bin/aunsorm-clock
 COPY --chmod=0644 LICENSE NOTICE licenses/Apache-2.0.txt /usr/share/doc/aunsorm/
+# Set directory traversal separately from the public documents' read modes.
+RUN chmod 0755 /usr/share/doc/aunsorm \
+    && chmod 0644 /usr/share/doc/aunsorm/LICENSE /usr/share/doc/aunsorm/NOTICE \
+        /usr/share/doc/aunsorm/Apache-2.0.txt
 USER aunsorm-clock
 EXPOSE 50117
 HEALTHCHECK --interval=15s --timeout=5s --retries=3 --start-period=10s \
