@@ -24,6 +24,58 @@ starting point for this local policy, subject to the upstream service's
 usage policy. When observations do not meet the timing policy, the
 preview is not ready.
 
+## Opt-in Chrony collector
+
+For a Linux host already disciplined by Chrony, the optional
+`scripts/clock-chrony-evidence.py` can publish the same evidence v1 document.
+It is not selected by the supplied timesyncd service or timer. Do not run
+both collectors against the same file or enable two clock discipline daemons.
+The collector queries only a single local Unix command socket, without
+reverse DNS or fallback to the command protocol over UDP. Configure upstream
+NTP/NTS, network and DNS resilience in Chrony and the deployment environment,
+not in the signer or in `chronyc`.
+
+The adapter targets the CSV layouts of `chronyc -n -c tracking`, `sources`
+and `ntpdata <selected-ip>` in Chrony 4.6. It rejects unexpected layouts.
+It reads the processed reference timestamp and the selected source's last
+good sample age, uses the older conservative time, and never substitutes
+collector runtime for a successful reference sample. It requires normal leap
+status, an external source, stable tracking across the capture, and at least
+two distinct fresh selected/combined upstream addresses throughout. This is
+a collection floor, **not** proof that the addresses represent independent
+operators or that their time is accurate. Configure at least four diverse and
+independently operated sources where feasible, following
+[RFC 8633](https://www.rfc-editor.org/rfc/rfc8633.html#section-3.2). If
+authentication is required, configure and verify it for all eligible upstreams
+with the [Chrony operational controls](https://chrony-project.org/doc/4.6/chronyc.html).
+A signed authority response does not, by itself, attest upstream NTS use.
+
+The selected peer delay is kept separate from the full root delay. The latter
+contributes half its value plus root dispersion to the root-distance budget;
+system-time correction is reported separately. Numeric evidence is rounded
+conservatively. The existing issuer's age, stratum, error and peer-delay limits
+still apply. A failed read or unsafe sample removes the last evidence file;
+no holdover mode, alternate signer, trust change, or licence extension is
+introduced.
+
+Try it against a **scratch** file before wiring any timer. The account
+running the collector must be allowed to read Chrony's local command socket.
+Avoid relaxing socket permissions or mounting it into the signer.
+
+```sh
+python3 -B -m unittest discover -s scripts -p 'test_clock_*_evidence.py'
+python3 -B scripts/clock-chrony-evidence.py \
+  --socket /run/chrony/chronyd.sock \
+  --output /path/to/operator-owned-scratch/evidence.json
+```
+
+Before promotion, check actual reports on the deployed version: remove an
+upstream in an isolated environment while independent healthy sources remain;
+then test loss of sufficient sources, stale evidence, a daemon restart, DNS
+loss during resolution, and signer readiness throughout. Document which
+routes actually survived and how quickly the original time quality was
+restored. Fixture tests do not establish those host/network properties.
+
 ## Isolated service
 
 Provision a dedicated 32-byte Ed25519 seed as a read-only secret file
