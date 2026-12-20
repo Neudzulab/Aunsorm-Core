@@ -2,7 +2,7 @@
 
 **A Rust toolkit for encrypted packets, key management, and authentication, with opt-in post-quantum cryptography.** Start with the command-line tool to try packet encryption on your own machine, use the Rust crates in an application, or run the HTTP components if you need services rather than a library.
 
-> **Development status:** The public main branch builds and is tested in CI. There is no Aunsorm 1.0 release or production security certification. Experimental features are off by default.
+> **Development status:** The public main branch builds and is tested in CI. There is no Aunsorm 1.0 release or production security certification. Experimental features are off by default. See the [public roadmap and release evidence](docs/roadmap.md) for the current stage, limitations, and requirements for 1.0.
 
 ## What you can use
 
