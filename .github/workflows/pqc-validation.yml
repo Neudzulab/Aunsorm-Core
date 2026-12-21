@@ -159,6 +159,7 @@ jobs:
           grep -q '^ml-kem ' kms-packet-deps.txt
           if grep -q '^pqcrypto-mlkem ' kms-packet-deps.txt; then exit 1; fi
           echo "Verified isolated KMS packet graph excludes pqcrypto-mlkem"
+          cargo +1.100.1 test --locked -p aunsorm-cli --features kms-recovery --test kms_recovery
       - name: Lint locked KMS with the seed feature disabled and enabled
         if: ${{ !cancelled() }}
         run: |
