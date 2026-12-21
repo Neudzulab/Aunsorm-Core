@@ -433,9 +433,19 @@ impl KmsClient {
             ));
         }
         let mut backend = self.require_local()?;
+        if backend.contains_wrapping_keys() {
+            return Err(KmsError::Approval(
+                "local stores with wrapping keys require bound restore".into(),
+            ));
+        }
         let aggregated = self.aggregate_local_policy(&backend)?;
         self.ensure_approvals(approvals, RESTORE_OPERATION, "local-store", aggregated)?;
         let restored = LocalBackend::from_encrypted_bytes(encrypted, encryption_key)?;
+        if restored.contains_wrapping_keys() {
+            return Err(KmsError::Approval(
+                "local stores with wrapping keys require bound restore".into(),
+            ));
+        }
         *backend = restored;
         Ok(())
     }

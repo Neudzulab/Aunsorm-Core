@@ -1504,6 +1504,15 @@ fn customer_custody_backup_relocates_historical_keys_after_bound_approval() {
     let backup = customer
         .export_local_backup_with_approvals(&customer_backup_key, &both)
         .unwrap();
+    let legacy = ApprovalBundle::new(
+        "kms.restore.local-store",
+        approvals(b"kms.restore.local-store:local-store"),
+        None,
+    );
+    assert!(matches!(
+        customer.restore_local_backup_with_approvals(&backup, &customer_backup_key, &legacy),
+        Err(crate::KmsError::Approval(_))
+    ));
 
     let destination = make_store([24, 25], true);
     let target = [26; 16];
