@@ -681,10 +681,7 @@ impl KmsClient {
         let mut signer_map: BTreeMap<String, String> = BTreeMap::new();
         let mut required = 0usize;
         let mut has_policy = false;
-        for key_id in backend.key_ids() {
-            let Some(policy) = backend.approvals(&key_id)?.cloned() else {
-                continue;
-            };
+        for policy in backend.store_approval_policies() {
             has_policy = true;
             required = required.max(policy.threshold());
             for signer_id in policy.signer_ids() {
@@ -707,6 +704,11 @@ impl KmsClient {
             }
         }
         if !has_policy {
+            if backend.contains_wrapping_keys() {
+                return Err(KmsError::Approval(
+                    "approval policy required for a local store with wrapping keys".into(),
+                ));
+            }
             return Ok(None);
         }
         let required_u8 = u8::try_from(required)

@@ -1396,6 +1396,160 @@ fn checkpointed_local_restore_checks_independent_authority_and_generation() {
     assert_ne!(client.key_kid(&descriptor).unwrap(), before);
 }
 
+#[test]
+fn customer_custody_backup_relocates_historical_keys_after_bound_approval() {
+    use crate::{
+        ApprovalBundle, ApprovalSignature, LocalRestoreCheckpoint, BOUND_LOCAL_RESTORE_OPERATION,
+    };
+    use sha2::{Digest as _, Sha256};
+
+    let first = SigningKey::from_bytes(&[11; 32]);
+    let second = SigningKey::from_bytes(&[12; 32]);
+    let authority = SigningKey::from_bytes(&[13; 32]);
+    let operator_keys = [("first", &first), ("second", &second)];
+    let customer_backup_key = [14; 32];
+    let initial_store_key = [15; 32];
+    let ids = ["old-generation", "current-generation"];
+    let make_store = |values: [u8; 2], include_policy: bool| {
+        let approvals = serde_json::json!({
+            "required": 2,
+            "signers": operator_keys.map(|(id, key)| serde_json::json!({
+                "id": id, "public_key": STANDARD.encode(key.verifying_key().as_bytes())
+            })),
+        });
+        let mut keys: Vec<_> = ids
+            .into_iter()
+            .zip(values)
+            .map(|(id, value)| {
+                serde_json::json!({
+                    "id": id, "purpose": "aes256-wrap", "material": STANDARD.encode([value; 32]),
+                })
+            })
+            .collect();
+        if include_policy {
+            keys.push(serde_json::json!({
+                "id": "store-approval", "purpose": "ed25519-sign", "material": STANDARD.encode([27; 32]),
+                "metadata": { "approvals": approvals },
+            }));
+        }
+        let plaintext = zeroize::Zeroizing::new(
+            serde_json::to_vec(&serde_json::json!({
+                "version": 2, "keys": keys
+            }))
+            .unwrap(),
+        );
+        let metadata = BackupMetadata::new(
+            OffsetDateTime::UNIX_EPOCH,
+            keys.iter()
+                .map(|key| key["id"].as_str().unwrap().to_owned())
+                .collect(),
+            2,
+        );
+        let sealed = EncryptedBackup::seal(&plaintext, &initial_store_key, metadata)
+            .unwrap()
+            .to_bytes()
+            .unwrap();
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(&sealed).unwrap();
+        file
+    };
+    let source = make_store([21, 22], true);
+    let customer = KmsClient::from_config(
+        KmsConfig::local_only_with_key(source.path(), &initial_store_key).unwrap(),
+    )
+    .unwrap();
+    let protected = ids.map(|id| {
+        customer
+            .wrap_key(
+                &BackendLocator::new(BackendKind::Local, id),
+                &[23; 32],
+                id.as_bytes(),
+            )
+            .unwrap()
+    });
+    let approvals = |message: &[u8]| {
+        operator_keys
+            .map(|(id, key)| ApprovalSignature::new(id, key.sign(message).to_bytes().to_vec()))
+            .to_vec()
+    };
+    let operation = "kms.backup.local-store";
+    let one = ApprovalBundle::new(
+        operation,
+        vec![ApprovalSignature::new(
+            "first",
+            first
+                .sign(b"kms.backup.local-store:local-store")
+                .to_bytes()
+                .to_vec(),
+        )],
+        None,
+    );
+    assert!(customer
+        .export_local_backup_with_approvals(&customer_backup_key, &one)
+        .is_err());
+    let both = ApprovalBundle::new(
+        operation,
+        approvals(b"kms.backup.local-store:local-store"),
+        None,
+    );
+    let ungoverned = make_store([21, 22], false);
+    let ungoverned_client = KmsClient::from_config(
+        KmsConfig::local_only_with_key(ungoverned.path(), &initial_store_key).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        ungoverned_client.export_local_backup_with_approvals(&customer_backup_key, &both),
+        Err(crate::KmsError::Approval(_))
+    ));
+    let backup = customer
+        .export_local_backup_with_approvals(&customer_backup_key, &both)
+        .unwrap();
+
+    let destination = make_store([24, 25], true);
+    let target = [26; 16];
+    let deadline = OffsetDateTime::now_utc().unix_timestamp() + 120;
+    let checkpoint = LocalRestoreCheckpoint {
+        target,
+        generation: 7,
+        backup_sha256: Sha256::digest(&backup).into(),
+        expires_at: deadline,
+    };
+    let relocated = KmsClient::from_config_for_checkpointed_local_restore(
+        KmsConfig::local_only_with_key(destination.path(), &initial_store_key).unwrap(),
+        target,
+        7,
+        &authority.verifying_key(),
+        &checkpoint,
+        &authority.sign(&checkpoint.signing_message()),
+    )
+    .unwrap();
+    let restore = ApprovalBundle::new(
+        BOUND_LOCAL_RESTORE_OPERATION,
+        approvals(&crate::bound_local_restore_message(
+            &target, &backup, deadline,
+        )),
+        None,
+    );
+    assert!(relocated
+        .restore_local_backup_bound(&backup, &initial_store_key, deadline, &restore)
+        .is_err());
+    relocated
+        .restore_local_backup_bound(&backup, &customer_backup_key, deadline, &restore)
+        .unwrap();
+    for (id, wrapped) in ids.into_iter().zip(protected) {
+        assert_eq!(
+            relocated
+                .unwrap_key(
+                    &BackendLocator::new(BackendKind::Local, id),
+                    &wrapped,
+                    id.as_bytes()
+                )
+                .unwrap(),
+            [23; 32]
+        );
+    }
+}
+
 #[cfg(feature = "kms-managed-pq")]
 #[test]
 fn managed_pq_packet_accepts_case_grant_and_preserves_historical_reads() {
