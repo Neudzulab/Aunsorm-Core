@@ -529,15 +529,23 @@ impl KmsClient {
             expires_at,
             approvals,
         )?;
-        let directory = std::fs::File::open(parent).map_err(recovery_io_error)?;
-        let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(recovery_io_error)?;
-        temporary.write_all(encrypted).map_err(recovery_io_error)?;
-        temporary.as_file().sync_all().map_err(recovery_io_error)?;
+        let directory = std::fs::File::open(parent).map_err(|error| recovery_io_error(&error))?;
+        let mut temporary =
+            tempfile::NamedTempFile::new_in(parent).map_err(|error| recovery_io_error(&error))?;
+        temporary
+            .write_all(encrypted)
+            .map_err(|error| recovery_io_error(&error))?;
+        temporary
+            .as_file()
+            .sync_all()
+            .map_err(|error| recovery_io_error(&error))?;
         check_restore_time(started_at, deadline)?;
         temporary
             .persist_noclobber(output)
-            .map_err(|error| recovery_io_error(error.error))?;
-        directory.sync_all().map_err(recovery_io_error)
+            .map_err(|error| recovery_io_error(&error.error))?;
+        directory
+            .sync_all()
+            .map_err(|error| recovery_io_error(&error))
     }
 
     fn validate_local_restore(
@@ -905,6 +913,6 @@ fn check_restore_time(started_at: i64, deadline: i64) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn recovery_io_error(error: io::Error) -> KmsError {
+fn recovery_io_error(error: &io::Error) -> KmsError {
     KmsError::Backup(format!("could not stage recovery file: {error}"))
 }
