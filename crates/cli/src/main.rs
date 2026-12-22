@@ -299,6 +299,12 @@ enum Commands {
     /// ACME otomasyon komutları
     #[command(subcommand)]
     Acme(AcmeCommands),
+    /// Write the exact bytes that customer operators approve for a local backup
+    #[cfg(all(target_os = "linux", feature = "kms-recovery"))]
+    KmsBackupRequest(kms_recovery::BackupRequestArgs),
+    /// Export an approved local backup encrypted with a customer-held key
+    #[cfg(all(target_os = "linux", feature = "kms-recovery"))]
+    KmsBackup(kms_recovery::BackupArgs),
     /// Stage a new KMS store using an approved offline recovery bundle
     #[cfg(all(target_os = "linux", feature = "kms-recovery"))]
     KmsRecover(kms_recovery::RecoveryArgs),
@@ -1944,6 +1950,10 @@ fn run(cli: Cli) -> CliResult<()> {
         Commands::Jwt(command) => handle_jwt(command),
         Commands::X509(command) => handle_x509(command),
         Commands::Acme(command) => handle_acme(command),
+        #[cfg(all(target_os = "linux", feature = "kms-recovery"))]
+        Commands::KmsBackupRequest(args) => kms_recovery::backup_request(&args),
+        #[cfg(all(target_os = "linux", feature = "kms-recovery"))]
+        Commands::KmsBackup(args) => kms_recovery::backup(&args),
         #[cfg(all(target_os = "linux", feature = "kms-recovery"))]
         Commands::KmsRecover(args) => kms_recovery::recover(&args),
         Commands::ValidateEndpoints(args) => handle_validate_endpoints(args),

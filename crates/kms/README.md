@@ -303,3 +303,33 @@ using the normal KMS configuration. Check the product's independently
 authorized restore gate, matching database backup, catalog and historical
 seed records before adopting it. Preserve the prior store and its recovery
 evidence for rollback.
+
+### Customer-controlled backup
+
+The same Linux `kms-recovery` feature enables `kms-backup-request` and
+`kms-backup`. Use a privately held, randomly generated 32-byte customer
+backup key and a source-store snapshot with an existing approval policy.
+
+```sh
+aunsorm-cli kms-backup-request \
+  --policy-store /private/store.snapshot --backup-key /private/customer.key \
+  --expires-at "$EXPIRY" > /private/backup-request.bin
+
+aunsorm-cli kms-backup \
+  --policy-store /private/store.snapshot --policy-store-key /private/store.key \
+  --backup-key /private/customer.key --approvals /private/backup-approvals.json \
+  --output /private/customer.backup
+```
+
+The request is a binary Ed25519 signing message containing a domain prefix
+(`Aunsorm/KMS/local-backup-approval/v2` followed by a NUL), signed Unix
+expiry as a big-endian 64-bit integer, SHA-256 of the exact encrypted store
+and SHA-256 of the customer backup key. Give the signers the request and
+independently verified commitments. Keep the customer key private. Use the
+same JSON structure as restore approvals, with the backup request expiry
+and each approver's signature on the backup request.
+
+The approval expires within one hour. Each approval binds the encrypted
+source bytes and the recipient key commitment. The command refuses an
+existing output and leaves the source snapshot untouched. Preserve the
+separate restore policy, checkpoint evidence and customer key for recovery.

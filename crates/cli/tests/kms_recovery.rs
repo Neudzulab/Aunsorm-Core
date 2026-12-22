@@ -123,3 +123,106 @@ fn cli_recovery_stages_only_the_checkpointed_customer_backup() {
     assert_eq!(fs::read(&output).unwrap(), backup);
     assert_eq!(fs::read(root.join("policy")).unwrap(), policy);
 }
+
+#[test]
+fn cli_backup_requires_approvals_bound_to_source_and_customer_key() {
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    let operators = [
+        ("first", SigningKey::from_bytes(&[20; 32])),
+        ("second", SigningKey::from_bytes(&[21; 32])),
+    ];
+    let signers: Vec<_> = operators.iter().map(|(id, key)| {
+        json!({"id":id, "public_key":STANDARD.encode(key.verifying_key().as_bytes())})
+    }).collect();
+    let content = json!({"version":2, "keys":[
+        {"id":"22222222222222222222222222222222","purpose":"mlkem-seed-wrap","material":STANDARD.encode([22;32])},
+        {"id":"operator-policy","purpose":"ed25519-sign","material":STANDARD.encode([23;32]),
+         "metadata":{"approvals":{"required":2,"signers":signers}}}
+    ]});
+    let source_key = [24; 32];
+    let customer_key = [25; 32];
+    let plain = serde_json::to_vec(&content).unwrap();
+    let seal = || {
+        EncryptedBackup::seal(
+            &plain,
+            &source_key,
+            BackupMetadata::new(
+                time::OffsetDateTime::UNIX_EPOCH,
+                vec!["22222222222222222222222222222222".into(), "operator-policy".into()],
+                2,
+            ),
+        )
+        .unwrap()
+        .to_bytes()
+        .unwrap()
+    };
+    let source = seal();
+    write(&root.join("source"), &source);
+    write(&root.join("substituted-source"), seal());
+    write(&root.join("store-key"), source_key);
+    write(&root.join("customer-key"), customer_key);
+    write(&root.join("substituted-key"), [26; 32]);
+    let expiry = time::OffsetDateTime::now_utc().unix_timestamp() + 120;
+    let request = cargo_bin_cmd!("aunsorm-cli")
+        .arg("kms-backup-request")
+        .arg("--policy-store")
+        .arg(root.join("source"))
+        .arg("--backup-key")
+        .arg(root.join("customer-key"))
+        .args(["--expires-at", &expiry.to_string()])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let approvals: Vec<_> = operators.iter().map(|(id, key)| {
+        json!({"signer_id":id,"signature":hex::encode(key.sign(&request).to_bytes())})
+    }).collect();
+    for (name, signatures) in [("one", &approvals[..1]), ("two", &approvals[..])] {
+        write(
+            &root.join(name),
+            serde_json::to_vec(&json!({"expires_at":expiry,"signatures":signatures})).unwrap(),
+        );
+    }
+    let run = |source: &str, key: &str, approvals: &str| {
+        let mut command = cargo_bin_cmd!("aunsorm-cli");
+        command
+            .arg("kms-backup")
+            .arg("--policy-store")
+            .arg(root.join(source))
+            .arg("--policy-store-key")
+            .arg(root.join("store-key"))
+            .arg("--backup-key")
+            .arg(root.join(key))
+            .arg("--approvals")
+            .arg(root.join(approvals))
+            .arg("--output")
+            .arg(root.join("backup"));
+        command
+    };
+    run("source", "customer-key", "one").assert().failure();
+    run("substituted-source", "customer-key", "two")
+        .assert()
+        .failure();
+    run("source", "substituted-key", "two").assert().failure();
+    assert!(!root.join("backup").exists());
+    run("source", "customer-key", "two")
+        .assert()
+        .success()
+        .stdout("");
+    run("source", "customer-key", "two").assert().failure();
+    let backup = EncryptedBackup::from_bytes(&fs::read(root.join("backup")).unwrap()).unwrap();
+    let decrypted: serde_json::Value =
+        serde_json::from_slice(&backup.open(&customer_key).unwrap()).unwrap();
+    let preserved = decrypted["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|key| key["id"] == "22222222222222222222222222222222")
+        .unwrap();
+    assert_eq!(preserved["material"], content["keys"][0]["material"]);
+    assert!(backup.open(&source_key).is_err());
+    assert_eq!(fs::read(root.join("source")).unwrap(), source);
+}
