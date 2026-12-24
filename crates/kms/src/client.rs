@@ -433,9 +433,19 @@ impl KmsClient {
             ));
         }
         let mut backend = self.require_local()?;
+        if backend.contains_wrapping_keys() {
+            return Err(KmsError::Approval(
+                "local stores with wrapping keys require bound restore".into(),
+            ));
+        }
         let aggregated = self.aggregate_local_policy(&backend)?;
         self.ensure_approvals(approvals, RESTORE_OPERATION, "local-store", aggregated)?;
         let restored = LocalBackend::from_encrypted_bytes(encrypted, encryption_key)?;
+        if restored.contains_wrapping_keys() {
+            return Err(KmsError::Approval(
+                "local stores with wrapping keys require bound restore".into(),
+            ));
+        }
         *backend = restored;
         Ok(())
     }
@@ -681,10 +691,7 @@ impl KmsClient {
         let mut signer_map: BTreeMap<String, String> = BTreeMap::new();
         let mut required = 0usize;
         let mut has_policy = false;
-        for key_id in backend.key_ids() {
-            let Some(policy) = backend.approvals(&key_id)?.cloned() else {
-                continue;
-            };
+        for policy in backend.store_approval_policies() {
             has_policy = true;
             required = required.max(policy.threshold());
             for signer_id in policy.signer_ids() {
@@ -707,6 +714,11 @@ impl KmsClient {
             }
         }
         if !has_policy {
+            if backend.contains_wrapping_keys() {
+                return Err(KmsError::Approval(
+                    "approval policy required for a local store with wrapping keys".into(),
+                ));
+            }
             return Ok(None);
         }
         let required_u8 = u8::try_from(required)

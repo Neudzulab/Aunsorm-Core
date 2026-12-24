@@ -347,6 +347,19 @@ impl LocalBackend {
         }
     }
 
+    pub(crate) fn store_approval_policies(&self) -> impl Iterator<Item = &ApprovalPolicy> {
+        self.keys.values().filter_map(|key| match key {
+            LocalKey::Ed25519 { approvals, .. } => approvals.as_ref(),
+            LocalKey::AesWrap { .. } => None,
+        })
+    }
+
+    pub(crate) fn contains_wrapping_keys(&self) -> bool {
+        self.keys
+            .values()
+            .any(|key| matches!(key, LocalKey::AesWrap { .. }))
+    }
+
     /// Anahtar rotasyon politikasını döndürür.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn rotation_policy(&self, key_id: &str) -> Result<Option<&RotationPolicy>> {
