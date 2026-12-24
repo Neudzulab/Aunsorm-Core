@@ -1,12 +1,13 @@
 use std::fs::{self, File};
-use std::io::{self, Read as _};
+use std::io::{self, Read as _, Write as _};
 use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use aunsorm_kms::{
-    ApprovalBundle, ApprovalSignature, KmsClient, KmsConfig, LocalRestoreCheckpoint,
-    BOUND_LOCAL_RESTORE_OPERATION,
+    bound_local_backup_message, ApprovalBundle, ApprovalSignature, KmsClient, KmsConfig,
+    LocalRestoreCheckpoint, BOUND_LOCAL_BACKUP_OPERATION, BOUND_LOCAL_RESTORE_OPERATION,
 };
 use clap::Args;
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -38,6 +39,30 @@ pub struct RecoveryArgs {
     authority_key: PathBuf,
     #[arg(long)]
     checkpoint: PathBuf,
+    #[arg(long)]
+    approvals: PathBuf,
+    #[arg(long)]
+    output: PathBuf,
+}
+
+#[derive(Args)]
+pub struct BackupRequestArgs {
+    #[arg(long)]
+    policy_store: PathBuf,
+    #[arg(long)]
+    backup_key: PathBuf,
+    #[arg(long)]
+    expires_at: i64,
+}
+
+#[derive(Args)]
+pub struct BackupArgs {
+    #[arg(long)]
+    policy_store: PathBuf,
+    #[arg(long)]
+    policy_store_key: PathBuf,
+    #[arg(long)]
+    backup_key: PathBuf,
     #[arg(long)]
     approvals: PathBuf,
     #[arg(long)]
@@ -124,30 +149,22 @@ fn fixed_hex<const SIZE: usize>(text: &str) -> CliResult<[u8; SIZE]> {
     Ok(bytes)
 }
 
-pub fn recover(args: &RecoveryArgs) -> CliResult<()> {
-    let parent = args
-        .output
+fn output_parent(output: &Path) -> CliResult<&Path> {
+    let parent = output
         .parent()
-        .filter(|_| args.output.is_absolute() && args.output.file_name().is_some())
-        .ok_or_else(|| invalid("recovery output requires a new absolute path"))?;
+        .filter(|_| output.is_absolute() && output.file_name().is_some())
+        .ok_or_else(|| invalid("KMS output requires a new absolute path"))?;
     let meta = fs::symlink_metadata(parent)?;
     if !meta.is_dir() || meta.uid() != geteuid().as_raw() || meta.mode() & 0o077 != 0 {
         return Err(invalid(
-            "recovery output directory must be private and operator-owned",
+            "KMS output directory must be private and operator-owned",
         ));
     }
-    let checkpoint: CheckpointFile =
-        serde_json::from_slice(&read_input(&args.checkpoint, EVIDENCE_LIMIT)?)?;
-    let statement = LocalRestoreCheckpoint {
-        target: fixed_hex(&checkpoint.target)?,
-        generation: checkpoint.generation,
-        backup_sha256: fixed_hex(&checkpoint.backup_sha256)?,
-        expires_at: checkpoint.expires_at,
-    };
-    let authority = VerifyingKey::from_bytes(&*raw_key(&args.authority_key)?)
-        .map_err(|_| invalid("invalid recovery authority public key"))?;
-    let approved: ApprovalFile =
-        serde_json::from_slice(&read_input(&args.approvals, EVIDENCE_LIMIT)?)?;
+    Ok(parent)
+}
+
+fn approval_bundle(path: &Path, operation: &str) -> CliResult<(ApprovalBundle, i64)> {
+    let approved: ApprovalFile = serde_json::from_slice(&read_input(path, EVIDENCE_LIMIT)?)?;
     let signatures: CliResult<Vec<_>> = approved
         .signatures
         .into_iter()
@@ -158,11 +175,81 @@ pub fn recover(args: &RecoveryArgs) -> CliResult<()> {
             ))
         })
         .collect();
-    let bundle = ApprovalBundle::new(
-        BOUND_LOCAL_RESTORE_OPERATION,
-        signatures?,
-        Some(approved.expires_at),
+    Ok((
+        ApprovalBundle::new(operation, signatures?, Some(approved.expires_at)),
+        approved.expires_at,
+    ))
+}
+
+pub fn backup_request(args: &BackupRequestArgs) -> CliResult<()> {
+    io::stdout().write_all(&bound_local_backup_message(
+        &read_input(&args.policy_store, STORE_LIMIT)?,
+        &*raw_key(&args.backup_key)?,
+        args.expires_at,
+    ))?;
+    Ok(())
+}
+
+pub fn backup(args: &BackupArgs) -> CliResult<()> {
+    let parent = output_parent(&args.output)?;
+    let directory = File::from(
+        open(
+            parent,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(io::Error::from)?,
     );
+    let meta = directory.metadata()?;
+    if meta.uid() != geteuid().as_raw() || meta.mode() & 0o077 != 0 {
+        return Err(invalid(
+            "KMS output directory must be private and operator-owned",
+        ));
+    }
+    let pinned = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
+    let output = pinned.join(
+        args.output
+            .file_name()
+            .ok_or_else(|| invalid("KMS output name"))?,
+    );
+    let (approvals, expiry) = approval_bundle(&args.approvals, BOUND_LOCAL_BACKUP_OPERATION)?;
+    let backup = KmsClient::export_local_backup_bound(
+        &read_input(&args.policy_store, STORE_LIMIT)?,
+        &*raw_key(&args.policy_store_key)?,
+        &*raw_key(&args.backup_key)?,
+        expiry,
+        &approvals,
+    )?;
+    let mut temporary = tempfile::NamedTempFile::new_in(pinned)?;
+    temporary.write_all(&backup)?;
+    temporary.as_file().sync_all()?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?;
+    if now.as_secs() >= u64::try_from(expiry).map_err(io::Error::other)? {
+        return Err(invalid("bound local backup deadline rejected"));
+    }
+    temporary
+        .persist_noclobber(output)
+        .map_err(|error| error.error)?;
+    directory.sync_all()?;
+    Ok(())
+}
+
+pub fn recover(args: &RecoveryArgs) -> CliResult<()> {
+    output_parent(&args.output)?;
+    let checkpoint: CheckpointFile =
+        serde_json::from_slice(&read_input(&args.checkpoint, EVIDENCE_LIMIT)?)?;
+    let statement = LocalRestoreCheckpoint {
+        target: fixed_hex(&checkpoint.target)?,
+        generation: checkpoint.generation,
+        backup_sha256: fixed_hex(&checkpoint.backup_sha256)?,
+        expires_at: checkpoint.expires_at,
+    };
+    let authority = VerifyingKey::from_bytes(&*raw_key(&args.authority_key)?)
+        .map_err(|_| invalid("invalid recovery authority public key"))?;
+    let (bundle, approved_expiry) =
+        approval_bundle(&args.approvals, BOUND_LOCAL_RESTORE_OPERATION)?;
     let policy = private_file(&args.policy_store, STORE_LIMIT)?;
     let policy_path = PathBuf::from(format!("/proc/self/fd/{}", policy.as_raw_fd()));
     let config = KmsConfig::local_only_with_key(&policy_path, &*raw_key(&args.policy_store_key)?)?;
@@ -177,7 +264,7 @@ pub fn recover(args: &RecoveryArgs) -> CliResult<()> {
     client.stage_local_recovery_file(
         &read_input(&args.backup, STORE_LIMIT)?,
         &*raw_key(&args.backup_key)?,
-        approved.expires_at,
+        approved_expiry,
         &bundle,
         &args.output,
     )?;

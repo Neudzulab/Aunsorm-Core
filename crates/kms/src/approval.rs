@@ -153,11 +153,7 @@ impl ApprovalBundle {
         self.verify_with(message, policy, VerifyingKey::verify)
     }
 
-    pub(crate) fn verify_bound_restore(
-        &self,
-        message: &[u8],
-        policy: &ApprovalPolicy,
-    ) -> Result<()> {
+    pub(crate) fn verify_bound(&self, message: &[u8], policy: &ApprovalPolicy) -> Result<()> {
         policy.require_distinct_keys()?;
         self.verify_with(message, policy, VerifyingKey::verify_strict)
     }

@@ -66,7 +66,10 @@ pub use approval::{ApprovalBundle, ApprovalPolicy, ApprovalSignature};
 pub use aunsorm_pqc::experimental_mlkem::{SeedAlgorithm, SeedKey};
 pub use backup::{BackupMetadata, EncryptedBackup};
 pub use checkpoint::LocalRestoreCheckpoint;
-pub use client::{bound_local_restore_message, KmsClient, BOUND_LOCAL_RESTORE_OPERATION};
+pub use client::{
+    bound_local_backup_message, bound_local_restore_message, KmsClient,
+    BOUND_LOCAL_BACKUP_OPERATION, BOUND_LOCAL_RESTORE_OPERATION,
+};
 #[cfg(feature = "kms-azure")]
 pub use config::{AzureBackendConfig, AzureKeyConfig};
 pub use config::{BackendKind, BackendLocator, KeyDescriptor, KmsConfig, LocalStoreConfig};

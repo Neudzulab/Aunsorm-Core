@@ -78,6 +78,25 @@ fn bound_local_restore_message_for_digest(
     message
 }
 
+/// Operation label for signatures on a customer-held local backup.
+pub const BOUND_LOCAL_BACKUP_OPERATION: &str = "kms.backup.local-store.v2";
+
+/// Build the message for a specific encrypted store, customer backup key and
+/// Unix expiry. Approvers must verify the source and the customer's key
+/// commitment independently before signing these bytes.
+#[must_use]
+pub fn bound_local_backup_message(
+    encrypted_store: &[u8],
+    customer_key: &[u8; 32],
+    expires_at: i64,
+) -> Vec<u8> {
+    let mut message = b"Aunsorm/KMS/local-backup-approval/v2\0".to_vec();
+    message.extend_from_slice(&expires_at.to_be_bytes());
+    message.extend_from_slice(&Sha256::digest(encrypted_store));
+    message.extend_from_slice(&Sha256::digest(customer_key));
+    message
+}
+
 const ROTATE_OPERATION: &str = "kms.rotate-ed25519";
 const BACKUP_OPERATION: &str = "kms.backup.local-store";
 const RESTORE_OPERATION: &str = "kms.restore.local-store";
@@ -414,9 +433,49 @@ impl KmsClient {
         approvals: &ApprovalBundle,
     ) -> Result<Vec<u8>> {
         let backend = self.require_local()?;
-        let aggregated = self.aggregate_local_policy(&backend)?;
+        let aggregated = Self::aggregate_local_policy(&backend)?;
         self.ensure_approvals(approvals, BACKUP_OPERATION, "local-store", aggregated)?;
         backend.export_encrypted(encryption_key)
+    }
+
+    /// Export an approved copy of the exact encrypted source file under a
+    /// different customer key. The source file is never changed.
+    ///
+    /// # Errors
+    /// Rejects an invalid input store, missing or invalid approval policy,
+    /// expired authorization, source or destination substitution, or a backup
+    /// key equal to the source encryption key.
+    pub fn export_local_backup_bound(
+        encrypted_store: &[u8],
+        store_key: &[u8; 32],
+        customer_key: &[u8; 32],
+        expires_at: i64,
+        approvals: &ApprovalBundle,
+    ) -> Result<Vec<u8>> {
+        let started = OffsetDateTime::now_utc().unix_timestamp();
+        let bad_deadline = || KmsError::Approval("bound local backup deadline rejected".into());
+        if expires_at <= started || expires_at > started.saturating_add(3600) {
+            return Err(bad_deadline());
+        }
+        if approvals.operation() != BOUND_LOCAL_BACKUP_OPERATION || store_key == customer_key {
+            return Err(KmsError::Approval(
+                "bound local backup requires a distinct customer key".into(),
+            ));
+        }
+        let backend = LocalBackend::from_encrypted_bytes(encrypted_store, store_key)?;
+        let policy = Self::aggregate_local_policy(&backend)?.ok_or_else(|| {
+            KmsError::Approval("approval policy required for bound local backup".into())
+        })?;
+        approvals.verify_bound(
+            &bound_local_backup_message(encrypted_store, customer_key, expires_at),
+            &policy,
+        )?;
+        let backup = backend.export_encrypted(customer_key)?;
+        let completed = OffsetDateTime::now_utc().unix_timestamp();
+        if completed < started || completed >= expires_at {
+            return Err(bad_deadline());
+        }
+        Ok(backup)
     }
 
     /// Şifreli yedekten yerel store'u geri yükler.
@@ -438,7 +497,7 @@ impl KmsClient {
                 "local stores with wrapping keys require bound restore".into(),
             ));
         }
-        let aggregated = self.aggregate_local_policy(&backend)?;
+        let aggregated = Self::aggregate_local_policy(&backend)?;
         self.ensure_approvals(approvals, RESTORE_OPERATION, "local-store", aggregated)?;
         let restored = LocalBackend::from_encrypted_bytes(encrypted, encryption_key)?;
         if restored.contains_wrapping_keys() {
@@ -570,7 +629,7 @@ impl KmsClient {
                 "bound local restore operation required".into(),
             ));
         }
-        let policy = self.aggregate_local_policy(backend)?.ok_or_else(|| {
+        let policy = Self::aggregate_local_policy(backend)?.ok_or_else(|| {
             KmsError::Approval("approval policy required for bound local restore".into())
         })?;
         let effective_deadline = if let Some(checkpoint) = scope.checkpoint {
@@ -602,7 +661,7 @@ impl KmsClient {
                 "encrypted backup does not match the independent restore digest".into(),
             ));
         }
-        approvals.verify_bound_restore(
+        approvals.verify_bound(
             &bound_local_restore_message_for_digest(&scope.target, &backup_sha256, expires_at),
             &policy,
         )?;
@@ -767,7 +826,7 @@ impl KmsClient {
         })
     }
 
-    fn aggregate_local_policy(&self, backend: &LocalBackend) -> Result<Option<ApprovalPolicy>> {
+    fn aggregate_local_policy(backend: &LocalBackend) -> Result<Option<ApprovalPolicy>> {
         let mut signer_map: BTreeMap<String, String> = BTreeMap::new();
         let mut required = 0usize;
         let mut has_policy = false;
