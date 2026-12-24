@@ -150,7 +150,10 @@ fn cli_backup_requires_approvals_bound_to_source_and_customer_key() {
             &source_key,
             BackupMetadata::new(
                 time::OffsetDateTime::UNIX_EPOCH,
-                vec!["22222222222222222222222222222222".into(), "operator-policy".into()],
+                vec![
+                    "22222222222222222222222222222222".into(),
+                    "operator-policy".into(),
+                ],
                 2,
             ),
         )
