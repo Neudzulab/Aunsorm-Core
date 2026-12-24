@@ -37,6 +37,8 @@ use zeroize::{ZeroizeOnDrop, Zeroizing};
 #[cfg(all(target_os = "linux", feature = "calibration-v2-issuer"))]
 mod calibration_v2_issuer;
 mod calibration_v2_policy;
+#[cfg(all(target_os = "linux", feature = "kms-recovery"))]
+mod kms_recovery;
 mod ratchet_root_file;
 mod ratchet_snapshot;
 #[cfg(all(target_os = "linux", feature = "experimental-receive-checkpoint"))]
@@ -297,6 +299,9 @@ enum Commands {
     /// ACME otomasyon komutları
     #[command(subcommand)]
     Acme(AcmeCommands),
+    /// Stage a new KMS store using an approved offline recovery bundle
+    #[cfg(all(target_os = "linux", feature = "kms-recovery"))]
+    KmsRecover(kms_recovery::RecoveryArgs),
     /// Uzak API uçlarını doğrula
     #[command(name = "validate-endpoints")]
     ValidateEndpoints(EndpointValidatorArgs),
@@ -1939,6 +1944,8 @@ fn run(cli: Cli) -> CliResult<()> {
         Commands::Jwt(command) => handle_jwt(command),
         Commands::X509(command) => handle_x509(command),
         Commands::Acme(command) => handle_acme(command),
+        #[cfg(all(target_os = "linux", feature = "kms-recovery"))]
+        Commands::KmsRecover(args) => kms_recovery::recover(&args),
         Commands::ValidateEndpoints(args) => handle_validate_endpoints(args),
     }
 }

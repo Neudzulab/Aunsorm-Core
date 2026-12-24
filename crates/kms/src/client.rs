@@ -468,10 +468,97 @@ impl KmsClient {
         expires_at: i64,
         approvals: &ApprovalBundle,
     ) -> Result<()> {
+        if self.restore_scope.is_none() {
+            return Err(KmsError::Approval(
+                "bound local restore target is not configured".into(),
+            ));
+        }
+        let mut backend = self.require_local()?;
+        let (restored, started_at, deadline) = self.validate_local_restore(
+            &backend,
+            encrypted,
+            encryption_key,
+            expires_at,
+            approvals,
+        )?;
+        check_restore_time(started_at, deadline)?;
+        *backend = restored;
+        Ok(())
+    }
+
+    /// Stage an approved customer-encrypted recovery file for a new local
+    /// store without changing the running store.
+    ///
+    /// The client must have an independently verified checkpoint for the
+    /// intended target. The caller must supply a new absolute path under a
+    /// trusted operator directory and govern activation separately.
+    ///
+    /// # Errors
+    /// Rejects invalid approvals, expired checkpoints, an existing destination,
+    /// or failures to write and sync the recovery file. After a directory sync
+    /// error, verify the output before retrying.
+    #[cfg(unix)]
+    pub fn stage_local_recovery_file(
+        &self,
+        encrypted: &[u8],
+        encryption_key: &[u8; 32],
+        expires_at: i64,
+        approvals: &ApprovalBundle,
+        output: &std::path::Path,
+    ) -> Result<()> {
+        use std::io::Write as _;
+
+        if self
+            .restore_scope
+            .and_then(|scope| scope.checkpoint)
+            .is_none()
+        {
+            return Err(KmsError::Approval(
+                "verified checkpoint required to stage a recovery file".into(),
+            ));
+        }
+        let parent = output
+            .parent()
+            .filter(|_| output.is_absolute() && output.file_name().is_some())
+            .ok_or_else(|| KmsError::Backup("absolute recovery file path required".into()))?;
+        let backend = self.require_local()?;
+        let (_, started_at, deadline) = self.validate_local_restore(
+            &backend,
+            encrypted,
+            encryption_key,
+            expires_at,
+            approvals,
+        )?;
+        let directory = std::fs::File::open(parent).map_err(|error| recovery_io_error(&error))?;
+        let mut temporary =
+            tempfile::NamedTempFile::new_in(parent).map_err(|error| recovery_io_error(&error))?;
+        temporary
+            .write_all(encrypted)
+            .map_err(|error| recovery_io_error(&error))?;
+        temporary
+            .as_file()
+            .sync_all()
+            .map_err(|error| recovery_io_error(&error))?;
+        check_restore_time(started_at, deadline)?;
+        temporary
+            .persist_noclobber(output)
+            .map_err(|error| recovery_io_error(&error.error))?;
+        directory
+            .sync_all()
+            .map_err(|error| recovery_io_error(&error))
+    }
+
+    fn validate_local_restore(
+        &self,
+        backend: &LocalBackend,
+        encrypted: &[u8],
+        encryption_key: &[u8; 32],
+        expires_at: i64,
+        approvals: &ApprovalBundle,
+    ) -> Result<(LocalBackend, i64, i64)> {
         let scope = self.restore_scope.ok_or_else(|| {
             KmsError::Approval("bound local restore target is not configured".into())
         })?;
-        let mut backend = self.require_local()?;
         let now = OffsetDateTime::now_utc().unix_timestamp();
         if expires_at <= now || expires_at > now.saturating_add(3600) {
             return Err(KmsError::Approval(
@@ -483,7 +570,7 @@ impl KmsClient {
                 "bound local restore operation required".into(),
             ));
         }
-        let policy = self.aggregate_local_policy(&backend)?.ok_or_else(|| {
+        let policy = self.aggregate_local_policy(backend)?.ok_or_else(|| {
             KmsError::Approval("approval policy required for bound local restore".into())
         })?;
         let effective_deadline = if let Some(checkpoint) = scope.checkpoint {
@@ -520,14 +607,7 @@ impl KmsClient {
             &policy,
         )?;
         let restored = LocalBackend::from_encrypted_bytes(encrypted, encryption_key)?;
-        let finished_at = OffsetDateTime::now_utc().unix_timestamp();
-        if finished_at < now || finished_at >= effective_deadline {
-            return Err(KmsError::Approval(
-                "bound local restore deadline rejected".into(),
-            ));
-        }
-        *backend = restored;
-        Ok(())
+        Ok((restored, now, effective_deadline))
     }
 
     /// AES anahtar sarma işlemini gerçekleştirir.
@@ -820,4 +900,19 @@ impl KmsClient {
 
 fn approval_message(operation: &str, key_id: &str) -> Vec<u8> {
     format!("{operation}:{key_id}").into_bytes()
+}
+
+fn check_restore_time(started_at: i64, deadline: i64) -> Result<()> {
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    if now < started_at || now >= deadline {
+        return Err(KmsError::Approval(
+            "bound local restore deadline rejected".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn recovery_io_error(error: &io::Error) -> KmsError {
+    KmsError::Backup(format!("could not stage recovery file: {error}"))
 }

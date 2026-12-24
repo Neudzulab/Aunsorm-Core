@@ -1557,13 +1557,70 @@ fn customer_custody_backup_relocates_historical_keys_after_bound_approval() {
         )),
         None,
     );
+    check_recovery(
+        &relocated,
+        &backup,
+        &initial_store_key,
+        &customer_backup_key,
+        deadline,
+        &restore,
+        ids.into_iter().zip(protected),
+    );
+}
+
+fn check_recovery<'a>(
+    relocated: &KmsClient,
+    backup: &[u8],
+    initial_store_key: &[u8; 32],
+    customer_backup_key: &[u8; 32],
+    deadline: i64,
+    restore: &crate::ApprovalBundle,
+    records: impl Clone + IntoIterator<Item = (&'a str, Vec<u8>)>,
+) {
     assert!(relocated
-        .restore_local_backup_bound(&backup, &initial_store_key, deadline, &restore)
+        .restore_local_backup_bound(backup, initial_store_key, deadline, restore)
         .is_err());
-    relocated
-        .restore_local_backup_bound(&backup, &customer_backup_key, deadline, &restore)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("recovered.store");
+        assert!(relocated
+            .stage_local_recovery_file(backup, initial_store_key, deadline, restore, &output)
+            .is_err());
+        assert!(!output.exists());
+        relocated
+            .stage_local_recovery_file(backup, customer_backup_key, deadline, restore, &output)
+            .unwrap();
+        assert!(relocated
+            .stage_local_recovery_file(backup, customer_backup_key, deadline, restore, &output)
+            .is_err());
+        assert_eq!(
+            std::fs::metadata(&output).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read(&output).unwrap(), backup);
+        let restarted = KmsClient::from_config(
+            KmsConfig::local_only_with_key(&output, customer_backup_key).unwrap(),
+        )
         .unwrap();
-    for (id, wrapped) in ids.into_iter().zip(protected) {
+        for (id, wrapped) in records.clone() {
+            let locator = BackendLocator::new(BackendKind::Local, id);
+            assert!(relocated
+                .unwrap_key(&locator, &wrapped, id.as_bytes())
+                .is_err());
+            assert_eq!(
+                restarted
+                    .unwrap_key(&locator, &wrapped, id.as_bytes())
+                    .unwrap(),
+                [23; 32]
+            );
+        }
+    }
+    relocated
+        .restore_local_backup_bound(backup, customer_backup_key, deadline, restore)
+        .unwrap();
+    for (id, wrapped) in records {
         assert_eq!(
             relocated
                 .unwrap_key(

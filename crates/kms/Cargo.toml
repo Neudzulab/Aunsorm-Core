@@ -55,6 +55,7 @@ time = { version = "0.3", default-features = false, features = ["std", "formatti
 
 [target.'cfg(unix)'.dependencies]
 rusqlite = { version = "=0.41.1", default-features = false, features = ["bundled"], optional = true }
+tempfile = "3"
 
 [dev-dependencies]
 tempfile = "3"

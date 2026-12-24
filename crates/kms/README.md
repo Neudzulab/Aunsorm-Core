@@ -264,3 +264,42 @@ packet permissions and defaults are unchanged. Commercial managed writes
 still need trusted time, current-generation/revocation evidence and an
 application-bound transaction or write fence. No production activation
 or signed release is implied.
+
+## Offline customer recovery file (Linux)
+
+Build the `aunsorm-cli` package with the `kms-recovery` feature. The command
+uses the current policy store's approval keys and an independently signed
+checkpoint to stage the exact encrypted backup as a new local store. It
+does not contact Case, alter the policy store or activate writers.
+
+    cargo build --locked -p aunsorm-cli --features kms-recovery
+    aunsorm-cli kms-recover \
+      --policy-store /private/current.store --policy-store-key /private/current.key \
+      --backup /private/customer.backup --backup-key /private/customer.key \
+      --target TRUSTED_TARGET_HEX --generation TRUSTED_GENERATION \
+      --authority-key /private/checkpoint-public.key --checkpoint /private/checkpoint.json \
+      --approvals /private/approvals.json --output /private/recovered.store
+
+Use an operator-owned, private directory. All input files are absolute,
+regular files with mode 0400 or 0600. Key files contain exactly 32 raw
+bytes. The authority file holds a public key. The store and backup key
+files hold separate customer-controlled keys. Keep the keys outside the
+store images and outside the approval bundle.
+
+A checkpoint JSON contains `target` (16 bytes in hex), `generation`,
+`backup_sha256` (32 bytes in hex), `expires_at` (Unix seconds), and
+`signature` (64 bytes in hex). The independent authority signs the
+bytes returned by `LocalRestoreCheckpoint::signing_message`. Supply the
+expected target and generation from trusted deployment state, outside
+the checkpoint and backup. The approvals JSON contains `expires_at` and
+`signatures`, an array of `signer_id` and 64-byte hex `signature` fields.
+The current store's approval signers sign the bytes returned by
+`bound_local_restore_message`. The same target, backup bytes and approval
+deadline must be used.
+
+The staged file remains encrypted under the customer backup key and is
+created without overwriting any existing file. Reopen it with that key
+using the normal KMS configuration. Check the product's independently
+authorized restore gate, matching database backup, catalog and historical
+seed records before adopting it. Preserve the prior store and its recovery
+evidence for rollback.
