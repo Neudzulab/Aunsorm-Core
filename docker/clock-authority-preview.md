@@ -24,6 +24,37 @@ starting point for this local policy, subject to the upstream service's
 usage policy. When observations do not meet the timing policy, the
 preview is not ready.
 
+## Opt-in local holdover
+
+By default the signer needs a synchronization within the last 40 seconds. With
+`AUNSORM_CLOCK_HOLDOVER_HOURS` (1 to 24) it instead keeps signing the host's
+own clock for that long after the last good synchronization, so the time
+service can poll at its normal interval and a network outage does not stop
+consumers. Run the timesyncd collector with `--holdover` for this mode: it
+records the boot id and uptime of each sample, keeps the last sample when a
+later one is missing or poor, and never re-anchors a recorded sample. Evidence
+without those fields still gets the default policy.
+
+The signed dispersion grows by 500 ppm of the time since the sample (1.8 s per
+hour, 43.2 s in 24 hours) plus any small step of the wall clock. Consumers with
+the standard 25 ms limit refuse it within a minute unless they opt in as well.
+A reboot, or a wall clock more than one second away from the uptime clock, ends
+the holdover until the next good synchronization. After an outage long enough
+for the clock to drift by more than a second, the correcting step does the same,
+usually for under a minute.
+
+Known limits: a source that moves the clock and is then sampled again is
+accepted as before. A paused or restored virtual machine stops both clocks, so
+its time is behind until the next synchronization; do not enable holdover on a
+host that is suspended or restored from memory snapshots. The Chrony collector
+does not support this mode.
+
+Enable it while the time service still polls every 16 seconds, in this order:
+consumer binaries, then their opt-in, then the signer with the variable set,
+then the collector flag, and only then the normal polling interval. Undo it in
+the reverse order. Recreating the signer causes a short gap; restart consumers
+that resolve its address only once, such as the MyEoffice bridge.
+
 ## Opt-in Chrony collector
 
 For a Linux host already disciplined by Chrony, the optional

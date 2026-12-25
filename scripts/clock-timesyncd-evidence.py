@@ -93,13 +93,52 @@ def write_atomic(output, evidence):
             temp.unlink(missing_ok=True)
 
 
+def uptime_ms():
+    seconds, hundredths = Path("/proc/uptime").read_text().split()[0].split(".")
+    return int(seconds) * 1000 + int(hundredths) * 10
+
+
+def anchored(evidence, boot_id, uptime):
+    """Tie the sample to this boot's uptime, which setting the wall clock cannot move."""
+    return {**evidence, "boot_id": boot_id,
+            "sample_uptime_ms": uptime - (evidence["observed_unix_ms"] - evidence["sample_unix_ms"])}
+
+
+def usable(evidence):
+    """The signer's limits: a poor reply must not replace the last good sample."""
+    return (evidence["round_trip_ms"] <= 50 and evidence["root_distance_ms"] <= 25
+            and abs(evidence["estimated_offset_ms"]) <= 150)
+
+
+def recorded(output, evidence):
+    """The first observation of a sample stays: a later clock change must not re-anchor it."""
+    try:
+        previous = json.loads(output.read_bytes())
+        return all(previous[key] == evidence[key] for key in ("boot_id", "sample_unix_ms"))
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--holdover", action="store_true",
+                        help="keep the last good sample for a signer with AUNSORM_CLOCK_HOLDOVER_HOURS")
     args = parser.parse_args()
     try:
-        write_atomic(args.output, collect())
-    except (OSError, ValueError, subprocess.SubprocessError):
+        evidence = collect()
+        if args.holdover:
+            evidence = anchored(evidence, Path("/proc/sys/kernel/random/boot_id").read_text().strip(), uptime_ms())
+            if not usable(evidence) or recorded(args.output, evidence):
+                return
+        write_atomic(args.output, evidence)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        if args.holdover:
+            # Keep the sample; the signer bounds its age. No new sample
+            # (ValueError) is normal between polls, a failed read is not.
+            if isinstance(error, ValueError):
+                return
+            parser.exit(1, f"clock observation failed: {type(error).__name__}\n")
         args.output.unlink(missing_ok=True)
         parser.exit(1, "clock observation unavailable\n")
 
