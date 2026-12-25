@@ -25,6 +25,12 @@ use zeroize::Zeroizing;
 const MAX_EVIDENCE_BYTES: u64 = 4096;
 const MAX_CAPTURE_AGE_MS: u64 = 15_000;
 const MAX_SAMPLE_AGE_MS: u64 = 40_000;
+const MAX_DISPERSION_MS: u32 = 25;
+/// Assumed worst drift of the host clock: 500 ppm, the kernel's own limit.
+const DRIFT_DIVISOR: u64 = 2000;
+const MAX_HOLDOVER_HOURS: u64 = 24;
+/// Largest wall clock step since the sample that holdover still signs as error.
+const MAX_HOLDOVER_STEP_MS: u64 = 1_000;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,6 +41,49 @@ struct Evidence {
     round_trip_ms: u32,
     root_distance_ms: u32,
     estimated_offset_ms: i64,
+    /// Written only by the collector's holdover mode: the running boot and its
+    /// uptime at the sample, which a change of the wall clock cannot move.
+    boot_id: Option<String>,
+    sample_uptime_ms: Option<u64>,
+}
+
+struct Uptime {
+    boot_id: String,
+    uptime_ms: u64,
+}
+
+fn parse_uptime(uptime: &str) -> Option<u64> {
+    let (seconds, fraction) = uptime.split_whitespace().next()?.split_once('.')?;
+    if fraction.len() != 2 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let hundredths = fraction.parse::<u64>().ok()?;
+    seconds
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1000)?
+        .checked_add(hundredths * 10)
+}
+
+fn read_uptime() -> Option<Uptime> {
+    let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    Some(Uptime {
+        boot_id: boot_id.trim().to_owned(),
+        uptime_ms: parse_uptime(&std::fs::read_to_string("/proc/uptime").ok()?)?,
+    })
+}
+
+fn parse_holdover(hours: Option<&str>) -> io::Result<Option<u64>> {
+    let Some(hours) = hours.filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    match hours.parse::<u64>() {
+        Ok(value) if (1..=MAX_HOLDOVER_HOURS).contains(&value) => Ok(Some(value * 3_600_000)),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "AUNSORM_CLOCK_HOLDOVER_HOURS must be 1 to 24",
+        )),
+    }
 }
 
 struct Authority {
@@ -42,6 +91,8 @@ struct Authority {
     fingerprint: String,
     key: SigningKey,
     evidence_path: PathBuf,
+    /// `None` keeps the strict policy: a synchronization within 40 seconds.
+    holdover_ms: Option<u64>,
 }
 
 fn unix_ms() -> Option<u64> {
@@ -65,12 +116,49 @@ fn read_evidence(path: &Path) -> Option<Evidence> {
 }
 
 impl Authority {
-    fn snapshot(&self, evidence: &Evidence, now: u64) -> Option<SecureClockSnapshot> {
-        let capture_age = now.checked_sub(evidence.observed_unix_ms)?;
-        let sample_age = now.checked_sub(evidence.sample_unix_ms)?;
-        if capture_age > MAX_CAPTURE_AGE_MS
-            || sample_age > MAX_SAMPLE_AGE_MS
-            || evidence.sample_unix_ms > evidence.observed_unix_ms
+    /// Signed timing error, or `None` when the evidence is outside the policy.
+    /// Evidence without a boot id always gets the strict policy.
+    fn dispersion_ms(&self, evidence: &Evidence, now: u64, uptime: Option<&Uptime>) -> Option<u32> {
+        let root_ms = evidence.root_distance_ms;
+        let (Some(holdover_ms), Some(boot_id)) = (self.holdover_ms, &evidence.boot_id) else {
+            let capture_age = now.checked_sub(evidence.observed_unix_ms)?;
+            let sample_age = now.checked_sub(evidence.sample_unix_ms)?;
+            if capture_age > MAX_CAPTURE_AGE_MS || sample_age > MAX_SAMPLE_AGE_MS {
+                return None;
+            }
+            // Include a conservative holdover allowance of 500 ppm.
+            let drift_ms = u32::try_from(sample_age.div_ceil(DRIFT_DIVISOR)).ok()?;
+            return root_ms
+                .checked_add(drift_ms)
+                .filter(|total| *total <= MAX_DISPERSION_MS);
+        };
+        // The host keeps its own time between synchronizations. Measure the
+        // interval with the uptime clock: a reboot or a changed wall clock
+        // ends the holdover until the next successful synchronization.
+        let uptime = uptime?;
+        if *boot_id != uptime.boot_id || root_ms > MAX_DISPERSION_MS {
+            return None;
+        }
+        let elapsed = uptime.uptime_ms.checked_sub(evidence.sample_uptime_ms?)?;
+        if elapsed > holdover_ms {
+            return None;
+        }
+        // Both clocks share the kernel's rate, so a difference is a step.
+        let step = now.abs_diff(evidence.sample_unix_ms.checked_add(elapsed)?);
+        if step > MAX_HOLDOVER_STEP_MS {
+            return None;
+        }
+        root_ms.checked_add(u32::try_from(elapsed.div_ceil(DRIFT_DIVISOR) + step).ok()?)
+    }
+
+    fn snapshot(
+        &self,
+        evidence: &Evidence,
+        now: u64,
+        uptime: Option<&Uptime>,
+    ) -> Option<SecureClockSnapshot> {
+        let dispersion_ms = self.dispersion_ms(evidence, now, uptime)?;
+        if evidence.sample_unix_ms > evidence.observed_unix_ms
             || !(1..=3).contains(&evidence.stratum)
             || evidence.round_trip_ms > 50
             || evidence.estimated_offset_ms.unsigned_abs() > 150
@@ -78,14 +166,9 @@ impl Authority {
             return None;
         }
 
-        // Include a conservative holdover allowance of 500 ppm.
         // This is a local timing policy, not a guarantee of upstream accuracy.
-        let holdover_ms = u32::try_from(sample_age.div_ceil(2000)).ok()?;
-        let dispersion_ms = evidence.root_distance_ms.checked_add(holdover_ms)?;
-        if dispersion_ms > 25 {
-            return None;
-        }
-
+        // In holdover the signed dispersion states the grown error; consumers
+        // with the standard 25 ms limit refuse it unless they opt in too.
         let mut snapshot = SecureClockSnapshot {
             authority_id: self.id.clone(),
             authority_fingerprint_hex: self.fingerprint.clone(),
@@ -103,7 +186,7 @@ impl Authority {
 
     fn current(&self) -> Option<SecureClockSnapshot> {
         let evidence = read_evidence(&self.evidence_path)?;
-        self.snapshot(&evidence, unix_ms()?)
+        self.snapshot(&evidence, unix_ms()?, read_uptime().as_ref())
     }
 }
 
@@ -160,11 +243,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let fingerprint = hex::encode(Sha256::digest(key.verifying_key().as_bytes()));
     let evidence_path = PathBuf::from(env::var("AUNSORM_CLOCK_EVIDENCE_FILE")?);
+    let holdover_ms = parse_holdover(env::var("AUNSORM_CLOCK_HOLDOVER_HOURS").ok().as_deref())?;
     let authority = Arc::new(Authority {
         id,
         fingerprint,
         key,
         evidence_path,
+        holdover_ms,
     });
     let app = Router::new()
         .route("/attestation", get(attestation))
@@ -192,6 +277,7 @@ mod tests {
                 fingerprint,
                 key,
                 evidence_path: PathBuf::new(),
+                holdover_ms: None,
             },
             Evidence {
                 observed_unix_ms: now - 100,
@@ -200,9 +286,121 @@ mod tests {
                 round_trip_ms: 8,
                 root_distance_ms: 4,
                 estimated_offset_ms: 1,
+                boot_id: None,
+                sample_uptime_ms: None,
             },
             now,
         )
+    }
+
+    const HOUR: u64 = 3_600_000;
+
+    /// Holdover of 24 hours, synchronized at uptime 1 hour.
+    fn holdover() -> (Authority, Evidence, u64) {
+        let (mut issuer, mut evidence, now) = fixture();
+        issuer.holdover_ms = Some(24 * HOUR);
+        evidence.boot_id = Some("boot-a".into());
+        evidence.sample_uptime_ms = Some(HOUR);
+        evidence.sample_unix_ms = now;
+        evidence.observed_unix_ms = now + 100;
+        (issuer, evidence, now)
+    }
+
+    fn uptime(boot_id: &str, uptime_ms: u64) -> Uptime {
+        Uptime {
+            boot_id: boot_id.into(),
+            uptime_ms,
+        }
+    }
+
+    #[test]
+    fn holdover_keeps_local_time_and_signs_the_growing_error() {
+        let (issuer, evidence, sample) = holdover();
+        for (elapsed, dispersion) in [(0, 4), (HOUR, 1_804), (24 * HOUR, 43_204)] {
+            let snapshot = issuer
+                .snapshot(
+                    &evidence,
+                    sample + elapsed,
+                    Some(&uptime("boot-a", HOUR + elapsed)),
+                )
+                .expect("snapshot");
+            assert_eq!(snapshot.unix_time_ms, sample + elapsed);
+            assert_eq!(snapshot.dispersion_ms, dispersion);
+        }
+        let late = 24 * HOUR + 1;
+        assert!(issuer
+            .snapshot(
+                &evidence,
+                sample + late,
+                Some(&uptime("boot-a", HOUR + late))
+            )
+            .is_none());
+    }
+
+    #[test]
+    fn holdover_ends_on_reboot_or_changed_wall_clock() {
+        let (issuer, evidence, sample) = holdover();
+        let now = sample + 2 * HOUR;
+        let running = uptime("boot-a", 3 * HOUR);
+        assert!(issuer.snapshot(&evidence, now, Some(&running)).is_some());
+        assert!(issuer
+            .snapshot(&evidence, now, Some(&uptime("boot-b", 3 * HOUR)))
+            .is_none());
+        assert!(issuer
+            .snapshot(&evidence, now, Some(&uptime("boot-a", HOUR - 1)))
+            .is_none());
+        assert!(issuer.snapshot(&evidence, now, None).is_none());
+        // A small step is signed as error, so consumers can follow it back.
+        for moved in [now + 500, now - 500] {
+            let snapshot = issuer
+                .snapshot(&evidence, moved, Some(&running))
+                .expect("step");
+            assert_eq!(snapshot.dispersion_ms, 4 + 3_600 + 500);
+        }
+        for moved in [now + 1_001, now - 1_001, now + 24 * HOUR, sample - HOUR] {
+            assert!(issuer.snapshot(&evidence, moved, Some(&running)).is_none());
+        }
+        // Evidence of a collector without holdover keeps the strict policy.
+        let mut plain = evidence;
+        plain.boot_id = None;
+        assert!(issuer.snapshot(&plain, now, Some(&running)).is_none());
+        assert!(issuer.snapshot(&plain, sample + 2_000, None).is_some());
+        plain.root_distance_ms = 25;
+        assert!(issuer.snapshot(&plain, sample + 2_000, None).is_none());
+    }
+
+    #[test]
+    fn holdover_still_requires_a_good_synchronization() {
+        let running = uptime("boot-a", HOUR + 1000);
+        for worsen in [
+            (|e: &mut Evidence| e.stratum = 4) as fn(&mut Evidence),
+            |e| e.round_trip_ms = 51,
+            |e| e.root_distance_ms = 26,
+            |e| e.estimated_offset_ms = -151,
+        ] {
+            let (issuer, mut evidence, sample) = holdover();
+            assert!(issuer
+                .snapshot(&evidence, sample + 1000, Some(&running))
+                .is_some());
+            worsen(&mut evidence);
+            assert!(issuer
+                .snapshot(&evidence, sample + 1000, Some(&running))
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn holdover_setting_and_uptime_are_strict() {
+        assert_eq!(parse_holdover(None).expect("unset"), None);
+        assert_eq!(parse_holdover(Some("")).expect("empty"), None);
+        assert_eq!(parse_holdover(Some("24")).expect("limit"), Some(24 * HOUR));
+        for value in ["0", "25", "-1", "1h", " 1"] {
+            assert!(parse_holdover(Some(value)).is_err());
+        }
+        assert_eq!(parse_uptime("12345.67 999.00\n"), Some(12_345_670));
+        for value in ["", "12345", "1.2 3", "x.00 1", "1.+5 1"] {
+            assert_eq!(parse_uptime(value), None);
+        }
     }
 
     #[test]
@@ -216,7 +414,7 @@ mod tests {
             Arc::new(anchor),
         )
         .expect("verifier");
-        let snapshot = issuer.snapshot(&evidence, now).expect("snapshot");
+        let snapshot = issuer.snapshot(&evidence, now, None).expect("snapshot");
         assert!(verifier.verify(&snapshot).is_ok());
     }
 
@@ -224,9 +422,9 @@ mod tests {
     fn evidence_age_policy() {
         let (issuer, mut evidence, now) = fixture();
         evidence.sample_unix_ms = now - MAX_SAMPLE_AGE_MS - 1;
-        assert!(issuer.snapshot(&evidence, now).is_none());
+        assert!(issuer.snapshot(&evidence, now, None).is_none());
         evidence.sample_unix_ms = now - 100;
         evidence.observed_unix_ms = now + 1;
-        assert!(issuer.snapshot(&evidence, now).is_none());
+        assert!(issuer.snapshot(&evidence, now, None).is_none());
     }
 }

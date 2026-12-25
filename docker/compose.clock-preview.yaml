@@ -6,6 +6,8 @@ services:
       AUNSORM_CLOCK_AUTHORITY_ID: ${AUNSORM_CLOCK_AUTHORITY_ID:?authority identity required}
       AUNSORM_CLOCK_SIGNING_KEY_FILE: /run/clock-key
       AUNSORM_CLOCK_EVIDENCE_FILE: /clock-evidence/evidence.json
+      # Passed through only when set (1 to 24); see clock-authority-preview.md.
+      AUNSORM_CLOCK_HOLDOVER_HOURS:
     volumes:
       - type: bind
         source: ${AUNSORM_CLOCK_KEY_PATH:?dedicated clock key file required}
