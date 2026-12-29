@@ -114,7 +114,7 @@ impl KmsClient {
         };
         #[cfg(feature = "kms-gcp")]
         let gcp = match config.gcp.take() {
-            Some(cfg) => Some(GcpBackend::new(cfg)?),
+            Some(cfg) => Some(GcpBackend::new(cfg, config.strict)?),
             None => None,
         };
         #[cfg(feature = "kms-azure")]
@@ -414,7 +414,9 @@ impl KmsClient {
             #[cfg(feature = "kms-pkcs11")]
             BackendKind::Pkcs11 => {
                 let backend = self.require_pkcs11()?;
-                backend.rotate_ed25519(locator.key_id(), approvals, self.strict)
+                let policy = backend.approvals(locator.key_id())?;
+                self.ensure_approvals(approvals, ROTATE_OPERATION, locator.key_id(), policy)?;
+                backend.rotate_ed25519(locator.key_id())
             }
             #[cfg(not(feature = "kms-pkcs11"))]
             BackendKind::Pkcs11 => Err(KmsError::BackendNotConfigured {
@@ -435,6 +437,12 @@ impl KmsClient {
         let backend = self.require_local()?;
         let aggregated = Self::aggregate_local_policy(&backend)?;
         self.ensure_approvals(approvals, BACKUP_OPERATION, "local-store", aggregated)?;
+        Self::ensure_each_key_quorum(
+            &backend,
+            approvals,
+            &approval_message(BACKUP_OPERATION, "local-store"),
+            false,
+        )?;
         backend.export_encrypted(encryption_key)
     }
 
@@ -466,10 +474,9 @@ impl KmsClient {
         let policy = Self::aggregate_local_policy(&backend)?.ok_or_else(|| {
             KmsError::Approval("approval policy required for bound local backup".into())
         })?;
-        approvals.verify_bound(
-            &bound_local_backup_message(encrypted_store, customer_key, expires_at),
-            &policy,
-        )?;
+        let message = bound_local_backup_message(encrypted_store, customer_key, expires_at);
+        approvals.verify_bound(&message, &policy)?;
+        Self::ensure_each_key_quorum(&backend, approvals, &message, true)?;
         let backup = backend.export_encrypted(customer_key)?;
         let completed = OffsetDateTime::now_utc().unix_timestamp();
         if completed < started || completed >= expires_at {
@@ -499,6 +506,12 @@ impl KmsClient {
         }
         let aggregated = Self::aggregate_local_policy(&backend)?;
         self.ensure_approvals(approvals, RESTORE_OPERATION, "local-store", aggregated)?;
+        Self::ensure_each_key_quorum(
+            &backend,
+            approvals,
+            &approval_message(RESTORE_OPERATION, "local-store"),
+            false,
+        )?;
         let restored = LocalBackend::from_encrypted_bytes(encrypted, encryption_key)?;
         if restored.contains_wrapping_keys() {
             return Err(KmsError::Approval(
@@ -661,10 +674,10 @@ impl KmsClient {
                 "encrypted backup does not match the independent restore digest".into(),
             ));
         }
-        approvals.verify_bound(
-            &bound_local_restore_message_for_digest(&scope.target, &backup_sha256, expires_at),
-            &policy,
-        )?;
+        let message =
+            bound_local_restore_message_for_digest(&scope.target, &backup_sha256, expires_at);
+        approvals.verify_bound(&message, &policy)?;
+        Self::ensure_each_key_quorum(backend, approvals, &message, true)?;
         let restored = LocalBackend::from_encrypted_bytes(encrypted, encryption_key)?;
         Ok((restored, now, effective_deadline))
     }
@@ -824,6 +837,32 @@ impl KmsClient {
             let io_err = io::Error::other(err.to_string());
             KmsError::unavailable(BackendKind::Local, io_err)
         })
+    }
+
+    /// Requires every key of the store to reach its own approval threshold.
+    ///
+    /// The aggregated policy accepts the highest threshold out of the union of all
+    /// keys' signers. On its own that lets the signers of one key approve a store-wide
+    /// export or restore that also covers keys whose policies do not list them, so a
+    /// store-wide operation is checked against each key's policy as well.
+    fn ensure_each_key_quorum(
+        backend: &LocalBackend,
+        bundle: &ApprovalBundle,
+        message: &[u8],
+        bound: bool,
+    ) -> Result<()> {
+        for policy in backend.store_approval_policies() {
+            bundle
+                .verify_own_quorum(message, policy, bound)
+                .map_err(|error| match error {
+                    KmsError::Approval(reason) => KmsError::Approval(format!(
+                        "every key in the local store must reach its own approval threshold: \
+                         {reason}"
+                    )),
+                    other => other,
+                })?;
+        }
+        Ok(())
     }
 
     fn aggregate_local_policy(backend: &LocalBackend) -> Result<Option<ApprovalPolicy>> {

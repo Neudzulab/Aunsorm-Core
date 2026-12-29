@@ -24,6 +24,29 @@ pub mod time {
         D: Deserializer<'de>,
     {
         let seconds = u64::deserialize(deserializer)?;
-        Ok(UNIX_EPOCH + Duration::from_secs(seconds))
+        // `UNIX_EPOCH + duration` panics when the sum is not representable.
+        UNIX_EPOCH
+            .checked_add(Duration::from_secs(seconds))
+            .ok_or_else(|| serde::de::Error::custom("timestamp is out of range"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::PolicyDocument;
+
+    #[test]
+    fn out_of_range_timestamp_is_an_error_not_a_panic() {
+        let document = |published_at: u64| {
+            serde_json::from_value::<PolicyDocument>(serde_json::json!({
+                "version": "1",
+                "description": "fixture",
+                "published_at": published_at,
+                "rules": [],
+            }))
+        };
+        assert!(document(1_700_000_000).is_ok());
+        let error = document(u64::MAX).expect_err("out of range");
+        assert!(error.to_string().contains("out of range"), "{error}");
     }
 }

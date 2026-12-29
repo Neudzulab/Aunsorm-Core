@@ -120,6 +120,16 @@ pub struct ApprovalSignerConfig {
     pub public_key: String,
 }
 
+type SignatureCheck =
+    fn(&VerifyingKey, &[u8], &Signature) -> std::result::Result<(), ed25519_dalek::SignatureError>;
+
+/// What a bundle check does with a signature whose signer the policy does not list.
+#[derive(Clone, Copy)]
+enum UnlistedSigner {
+    Reject,
+    Skip,
+}
+
 /// Signature bundle presented when performing a privileged operation.
 #[derive(Debug, Clone)]
 pub struct ApprovalBundle {
@@ -150,23 +160,50 @@ impl ApprovalBundle {
 
     /// Verifies bundle against policy and message to be signed.
     pub fn verify(&self, message: &[u8], policy: &ApprovalPolicy) -> Result<()> {
-        self.verify_with(message, policy, VerifyingKey::verify)
+        self.verify_with(
+            message,
+            policy,
+            VerifyingKey::verify,
+            UnlistedSigner::Reject,
+        )
     }
 
     pub(crate) fn verify_bound(&self, message: &[u8], policy: &ApprovalPolicy) -> Result<()> {
         policy.require_distinct_keys()?;
-        self.verify_with(message, policy, VerifyingKey::verify_strict)
+        self.verify_with(
+            message,
+            policy,
+            VerifyingKey::verify_strict,
+            UnlistedSigner::Reject,
+        )
+    }
+
+    /// Verifies that the bundle reaches `policy`'s threshold with that policy's own signers.
+    ///
+    /// Signatures by signers the policy does not list are skipped: they neither count
+    /// towards the threshold nor fail the check. An operation that covers several keys
+    /// calls this once per key, so the signers of one key cannot stand in for the signers
+    /// of another. `bound` selects the strict signature check of [`Self::verify_bound`].
+    pub(crate) fn verify_own_quorum(
+        &self,
+        message: &[u8],
+        policy: &ApprovalPolicy,
+        bound: bool,
+    ) -> Result<()> {
+        let check: SignatureCheck = if bound {
+            VerifyingKey::verify_strict
+        } else {
+            VerifyingKey::verify
+        };
+        self.verify_with(message, policy, check, UnlistedSigner::Skip)
     }
 
     fn verify_with(
         &self,
         message: &[u8],
         policy: &ApprovalPolicy,
-        verify_signature: fn(
-            &VerifyingKey,
-            &[u8],
-            &Signature,
-        ) -> std::result::Result<(), ed25519_dalek::SignatureError>,
+        verify_signature: SignatureCheck,
+        unlisted: UnlistedSigner,
     ) -> Result<()> {
         if let Some(expiration) = self.expires_at {
             let now = OffsetDateTime::now_utc().unix_timestamp();
@@ -186,10 +223,15 @@ impl ApprovalBundle {
             }
             let signer_id = signature.signer_id();
             let Some(verifying_key) = policy.verifying_key(signer_id) else {
-                return Err(KmsError::Approval(format!(
-                    "unknown approval signer: {}",
-                    signer_id
-                )));
+                match unlisted {
+                    UnlistedSigner::Skip => continue,
+                    UnlistedSigner::Reject => {
+                        return Err(KmsError::Approval(format!(
+                            "unknown approval signer: {}",
+                            signer_id
+                        )))
+                    }
+                }
             };
             let signature_bytes: [u8; 64] = signature
                 .signature()

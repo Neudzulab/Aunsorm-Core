@@ -80,3 +80,25 @@ for existing changes and attributions.
   the next run. Session commands now hold an exclusive lock on
   `<state>.lock`, and the packet is published only after the state is on
   disk. Restoring or copying a state file still repeats message numbers.
+- **Behaviour change** — `aunsorm-kms` (GCP, Azure): `base_url` must be
+  `https`; `http` is accepted only for a loopback host outside strict mode.
+  Redirects are not followed. A public key or `kid` that is configured, or
+  was learned on first use, is no longer replaced by what a response claims:
+  a response that disagrees is an error, and a returned signature is verified
+  against the known key before it is handed on. Strict mode requires
+  `public_key` for every GCP key, as it already did for Azure and PKCS#11.
+  An endpoint whose `kid` is not the hex SHA-256 of the key needs that `kid`
+  in the configuration.
+- **Behaviour change** — `aunsorm-kms`: a backup or restore of the local
+  store was approved by the highest threshold out of the union of all keys'
+  signers, so the signers of one key could approve an export that also
+  contained keys whose policies do not list them. Every key's own policy must
+  now be met by the same bundle, for the legacy and the bound operations.
+- `aunsorm-kms` (PKCS#11): the rotation approval was checked against a
+  message built from the bundle's own operation label, so an approval signed
+  for any other operation authorised a rotation. It is now checked against
+  `kms.rotate-ed25519`, as for the local backend. A key whose rotation policy
+  has `auto_rotate: false` is no longer replaced on the first signature after
+  its expiry.
+- `aunsorm-kms`, `aunsorm-mdm`: a rotation period or a timestamp that cannot
+  be represented is a configuration or parse error; it was a panic.

@@ -12,6 +12,7 @@ use crate::error::{KmsError, Result};
 use crate::rotation::RotationPolicyConfig;
 
 const LOCAL_STORE_KEY_ENV: &str = "AUNSORM_KMS_LOCAL_STORE_KEY";
+const STRICT_ENV: &str = "AUNSORM_STRICT";
 
 #[cfg(any(feature = "kms-gcp", feature = "kms-azure", feature = "kms-pkcs11"))]
 use serde::{de::DeserializeOwned, Deserialize};
@@ -233,15 +234,17 @@ impl KmsConfig {
     /// Ortam değişkenlerinden yapılandırma üretir.
     ///
     /// Desteklenen değişkenler:
-    /// - `AUNSORM_STRICT`: `1` veya `true` ise strict kip aktif.
+    /// - `AUNSORM_STRICT`: `1`, `true`, `yes` or `on` enables strict mode; unset, empty, `0`,
+    ///   `false`, `no` or `off` disables it. Case and surrounding whitespace are ignored.
     /// - `AUNSORM_KMS_FALLBACK`: `1` ise fallback denemelerine izin verilir (varsayılan: devre dışı).
     /// - `AUNSORM_KMS_LOCAL_STORE`: Yerel store JSON dosya yolu.
     ///
     /// # Errors
     ///
     /// Yerel store yolunun okunması başarısız olursa `KmsError` döner.
+    /// Any other `AUNSORM_STRICT` value is rejected with `KmsError::Config`.
     pub fn from_env() -> Result<Self> {
-        let strict = parse_bool(env::var("AUNSORM_STRICT").ok().as_deref()).unwrap_or(false);
+        let strict = strict_from_env()?;
         let allow_fallback =
             parse_bool(env::var("AUNSORM_KMS_FALLBACK").ok().as_deref()).unwrap_or(false);
         let local_store = match env::var("AUNSORM_KMS_LOCAL_STORE").ok() {
@@ -418,6 +421,31 @@ fn parse_bool(value: Option<&str>) -> Option<bool> {
     }
 }
 
+fn strict_from_env() -> Result<bool> {
+    match env::var(STRICT_ENV) {
+        Ok(raw) => parse_strict(&raw),
+        Err(env::VarError::NotPresent) => Ok(false),
+        Err(env::VarError::NotUnicode(_)) => Err(KmsError::Config(format!(
+            "{STRICT_ENV} is not valid unicode"
+        ))),
+    }
+}
+
+/// Interprets an `AUNSORM_STRICT` value. Unknown spellings are rejected so a
+/// typo cannot silently disable strict mode.
+fn parse_strict(raw: &str) -> Result<bool> {
+    let value = raw.trim();
+    if value.is_empty() {
+        return Ok(false);
+    }
+    parse_bool(Some(value)).ok_or_else(|| {
+        KmsError::Config(format!(
+            "{STRICT_ENV} has an unrecognised value {value:?}; \
+             expected 1/true/yes/on or 0/false/no/off"
+        ))
+    })
+}
+
 #[cfg(any(feature = "kms-gcp", feature = "kms-azure", feature = "kms-pkcs11"))]
 fn parse_json_config<T: DeserializeOwned>(value: Option<String>, name: &str) -> Result<Option<T>> {
     let Some(raw) = value else {
@@ -456,4 +484,39 @@ fn decode_key_material(value: &str, name: &str) -> Result<Zeroizing<[u8; 32]>> {
     }
     key.copy_from_slice(&decoded);
     Ok(key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_bool, parse_strict};
+    use crate::error::KmsError;
+
+    #[test]
+    fn strict_flag_accepts_documented_spellings() {
+        for value in ["1", "true", "TRUE", "Yes", "on", " 1 ", "\ttrue\n", "ON "] {
+            assert!(parse_strict(value).expect("strict spelling"), "{value:?}");
+        }
+        for value in ["", "   ", "0", "false", "False", "no", "OFF", " 0\n"] {
+            assert!(!parse_strict(value).expect("relaxed spelling"), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn strict_flag_rejects_unknown_spellings() {
+        for value in ["2", "enabled", "strict", "tru", "1 1", "yes!", "y"] {
+            assert!(
+                matches!(parse_strict(value), Err(KmsError::Config(_))),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_flag_parsing_is_unchanged() {
+        assert_eq!(parse_bool(Some("1")), Some(true));
+        assert_eq!(parse_bool(Some("OFF")), Some(false));
+        assert_eq!(parse_bool(Some(" 1 ")), None);
+        assert_eq!(parse_bool(Some("maybe")), None);
+        assert_eq!(parse_bool(None), None);
+    }
 }
