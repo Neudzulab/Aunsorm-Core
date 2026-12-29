@@ -79,7 +79,7 @@ use time::{Duration, OffsetDateTime};
 use x509_parser::{certificate::X509Certificate, prelude::FromDer};
 
 use crate::{
-    build_extension_oid, calib_from_text, calibration_extension_from_parts, deterministic_serial,
+    build_extension_oid, calib_from_text, calibration_extension_from_parts, certificate_serial,
     SubjectAltName, X509Error, CALIBRATION_EXTENSION_ARC, DEFAULT_BASE_OID,
 };
 
@@ -351,7 +351,6 @@ pub fn generate_root_ca(params: &RootCaParams<'_>) -> Result<RootCaCert, X509Err
     let now = OffsetDateTime::now_utc();
     cert_params.not_before = now - Duration::days(1);
     cert_params.not_after = now + Duration::days(i64::from(params.validity_days));
-    cert_params.serial_number = Some(deterministic_serial(&calibration));
 
     let calibration_extension = calibration_extension_from_parts(
         &extension_oid,
@@ -363,6 +362,7 @@ pub fn generate_root_ca(params: &RootCaParams<'_>) -> Result<RootCaCert, X509Err
     cert_params.custom_extensions.push(calibration_extension);
 
     let key_pair = algorithm.generate_keypair()?;
+    cert_params.serial_number = Some(certificate_serial(&calibration, key_pair.public_key_raw()));
     let certificate = cert_params.self_signed(&key_pair)?;
 
     Ok(RootCaCert {
@@ -407,7 +407,6 @@ pub fn issue_intermediate_ca_with_backend(
     let now = OffsetDateTime::now_utc();
     cert_params.not_before = now - Duration::days(1);
     cert_params.not_after = now + Duration::days(i64::from(params.validity_days));
-    cert_params.serial_number = Some(deterministic_serial(&calibration));
 
     let calibration_extension = calibration_extension_from_parts(
         &extension_oid,
@@ -421,6 +420,10 @@ pub fn issue_intermediate_ca_with_backend(
     let issuer_key = BackendSigningKey::new(backend);
     let issuer = Issuer::from_ca_cert_pem(backend.certificate_pem(), issuer_key)?;
     let intermediate_key = KeyPair::generate_for(&rcgen::PKCS_ED25519)?;
+    cert_params.serial_number = Some(certificate_serial(
+        &calibration,
+        intermediate_key.public_key_raw(),
+    ));
     let certificate = cert_params.signed_by(&intermediate_key, &issuer)?;
 
     Ok(IntermediateCaCert {
@@ -455,7 +458,8 @@ pub fn sign_server_cert(params: &ServerCertParams<'_>) -> Result<ServerCert, X50
     let algorithm = params.key_algorithm.unwrap_or_default();
 
     let mut cert_params = CertificateParams::new(vec![params.hostname.to_owned()])?;
-    cert_params.is_ca = IsCa::NoCa;
+    // `CA:FALSE` açıkça yazılır; uzantının yokluğunu her doğrulayıcı aynı yorumlamaz.
+    cert_params.is_ca = IsCa::ExplicitNoCa;
     cert_params.key_usages = vec![
         KeyUsagePurpose::DigitalSignature,
         KeyUsagePurpose::KeyEncipherment,
@@ -467,7 +471,6 @@ pub fn sign_server_cert(params: &ServerCertParams<'_>) -> Result<ServerCert, X50
     let now = OffsetDateTime::now_utc();
     cert_params.not_before = now - Duration::days(1);
     cert_params.not_after = now + Duration::days(i64::from(params.validity_days));
-    cert_params.serial_number = Some(deterministic_serial(&calibration));
 
     for dns in params.extra_dns {
         let trimmed = dns.trim();
@@ -495,6 +498,10 @@ pub fn sign_server_cert(params: &ServerCertParams<'_>) -> Result<ServerCert, X50
     let ca_key = KeyPair::from_pem(params.ca_key_pem)?;
     let issuer = Issuer::from_ca_cert_pem(params.ca_cert_pem, ca_key)?;
     let server_key = algorithm.generate_keypair()?;
+    cert_params.serial_number = Some(certificate_serial(
+        &calibration,
+        server_key.public_key_raw(),
+    ));
     let certificate = cert_params.signed_by(&server_key, &issuer)?;
 
     Ok(ServerCert {
@@ -560,13 +567,55 @@ fn generate_ed25519_keypair_with_native_rng() -> Result<KeyPair, X509Error> {
         .map_err(|err| X509Error::KeyGeneration(err.to_string()))
 }
 
+/// Bir sertifikanın başka sertifikaları imzalamaya yetkili olduğunu doğrular.
+///
+/// İmza ve ad eşleşmesi tek başına yetmez: `basicConstraints` denetlenmezse CA'dan
+/// sunucu sertifikası almış herkes, o sertifikayı ara CA gibi kullanarak dilediği ad
+/// için geçerli görünen bir zincir kurabilir.
+fn ensure_issuer_may_sign(
+    issuer: &X509Certificate<'_>,
+    intermediates_below: usize,
+) -> Result<(), X509Error> {
+    let refuse = |reason: &str| {
+        X509Error::ChainVerification(format!(
+            "{} sertifika imzalamaya yetkili değil: {reason}",
+            issuer.tbs_certificate.subject
+        ))
+    };
+    let constraints = issuer
+        .basic_constraints()
+        .map_err(|err| refuse(&err.to_string()))?
+        .ok_or_else(|| refuse("basicConstraints yok"))?
+        .value;
+    if !constraints.ca {
+        return Err(refuse("CA:FALSE"));
+    }
+    if let Some(limit) = constraints.path_len_constraint {
+        if u64::try_from(intermediates_below).unwrap_or(u64::MAX) > u64::from(limit) {
+            return Err(refuse("pathLenConstraint aşıldı"));
+        }
+    }
+    if let Some(usage) = issuer.key_usage().map_err(|err| refuse(&err.to_string()))? {
+        if !usage.value.key_cert_sign() {
+            return Err(refuse("keyUsage keyCertSign içermiyor"));
+        }
+    }
+    Ok(())
+}
+
 /// Verifies that the provided leaf certificate chains up to the root using the optional
 /// intermediate certificates.
 ///
+/// Every issuer in the chain must be a CA (`basicConstraints` with `CA:TRUE`, a key usage
+/// that allows `keyCertSign` when one is present, and a path length that covers the
+/// certificates below it). Revocation, name constraints and extended key usage are not
+/// evaluated; callers that need them must check separately.
+///
 /// # Errors
 ///
-/// Returns [`X509Error`] when the PEM structures are invalid, the chain breaks or
-/// any certificate is expired at verification time.
+/// Returns [`X509Error`] when the PEM structures are invalid, the chain breaks, an
+/// issuer is not allowed to sign certificates or any certificate is expired at
+/// verification time.
 pub fn verify_certificate_chain(
     leaf_pem: &str,
     intermediates: &[&str],
@@ -604,6 +653,8 @@ pub fn verify_certificate_chain(
                 issuer.tbs_certificate.subject, subject.tbs_certificate.issuer
             )));
         }
+        // `index`, imzalanan sertifikanın altında kalan ara sertifika sayısıdır.
+        ensure_issuer_may_sign(&issuer, index)?;
 
         let validity = subject.validity();
         let not_before = validity.not_before.to_datetime();
@@ -975,6 +1026,124 @@ mod tests {
         let csr = generate_certificate_signing_request(&params).expect("csr");
         let private_key = RsaPrivateKey::from_pkcs8_pem(&csr.private_key_pem).expect("rsa pem");
         assert_eq!(private_key.n().bits(), 2048);
+    }
+
+    #[test]
+    fn certificates_issued_with_one_calibration_have_distinct_serials() {
+        let root_params = RootCaParams {
+            common_name: "Serial Root",
+            org_salt: b"serial-salt",
+            calibration_text: "Serial Calibration",
+            validity_days: 3650,
+            cps_uris: &[],
+            policy_oids: &[],
+            key_algorithm: None,
+        };
+        let root = generate_root_ca(&root_params).expect("root");
+        let issue = |hostname: &str| {
+            sign_server_cert(&ServerCertParams {
+                hostname,
+                org_salt: b"serial-salt",
+                // Bir CA, imzaladığı bütün sertifikalarda aynı kalibrasyonu kullanır.
+                calibration_text: "Serial Calibration",
+                ca_cert_pem: &root.certificate_pem,
+                ca_key_pem: &root.private_key_pem,
+                validity_days: 365,
+                extra_dns: &[],
+                extra_ips: &[],
+                key_algorithm: None,
+            })
+            .expect("server certificate")
+        };
+        let first = issue("one.aunsorm.test");
+        let second = issue("two.aunsorm.test");
+        let again = issue("one.aunsorm.test");
+
+        let serials: Vec<String> = [&root.certificate_pem, &first.certificate_pem]
+            .into_iter()
+            .chain([&second.certificate_pem, &again.certificate_pem])
+            .map(|pem| crate::certificate_serial_hex(pem).expect("serial"))
+            .collect();
+        for (index, serial) in serials.iter().enumerate() {
+            let bytes = hex::decode(serial).expect("hex serial");
+            assert!(bytes.len() <= 20, "{serial}");
+            assert!(
+                bytes.first().is_some_and(|byte| byte & 0x80 == 0),
+                "{serial}"
+            );
+            assert!(
+                !serials[..index].contains(serial),
+                "serial {serial} is reused: {serials:?}"
+            );
+        }
+
+        // Okunan değer, sertifikanın içindeki seri numarasıdır.
+        let der = parse(first.certificate_pem)
+            .expect("pem")
+            .contents()
+            .to_vec();
+        let (_, certificate) = X509Certificate::from_der(&der).expect("certificate");
+        assert_eq!(hex::encode(certificate.raw_serial()), serials[1]);
+        let constraints = certificate
+            .basic_constraints()
+            .expect("basic constraints")
+            .expect("a server certificate states CA:FALSE explicitly");
+        assert!(!constraints.value.ca);
+    }
+
+    #[test]
+    fn a_server_certificate_cannot_act_as_an_issuer() {
+        let root = generate_root_ca(&RootCaParams {
+            common_name: "Constraint Root",
+            org_salt: b"constraint-salt",
+            calibration_text: "Constraint Root Calibration",
+            validity_days: 3650,
+            cps_uris: &[],
+            policy_oids: &[],
+            key_algorithm: None,
+        })
+        .expect("root");
+        // CA'dan meşru yolla alınmış sıradan bir sunucu sertifikası.
+        let holder = sign_server_cert(&ServerCertParams {
+            hostname: "holder.aunsorm.test",
+            org_salt: b"constraint-salt",
+            calibration_text: "Constraint Server",
+            ca_cert_pem: &root.certificate_pem,
+            ca_key_pem: &root.private_key_pem,
+            validity_days: 365,
+            extra_dns: &[],
+            extra_ips: &[],
+            key_algorithm: None,
+        })
+        .expect("holder certificate");
+        // Sahibi, bu sertifikayı CA gibi kullanıp başka bir ad için sertifika imzalar.
+        let forged = sign_server_cert(&ServerCertParams {
+            hostname: "bank.aunsorm.test",
+            org_salt: b"constraint-salt",
+            calibration_text: "Constraint Server",
+            ca_cert_pem: &holder.certificate_pem,
+            ca_key_pem: &holder.private_key_pem,
+            validity_days: 365,
+            extra_dns: &[],
+            extra_ips: &[],
+            key_algorithm: None,
+        })
+        .expect("forged certificate");
+
+        let outcome = verify_certificate_chain(
+            &forged.certificate_pem,
+            &[&holder.certificate_pem],
+            &root.certificate_pem,
+        );
+        assert!(
+            matches!(&outcome, Err(X509Error::ChainVerification(message)) if message.contains("CA:FALSE")),
+            "a leaf certificate must not validate as an issuer: {:?}",
+            outcome.map(|validation| validation.subjects)
+        );
+
+        // Meşru zincir etkilenmez.
+        verify_certificate_chain(&holder.certificate_pem, &[], &root.certificate_pem)
+            .expect("legitimate chain");
     }
 
     #[test]

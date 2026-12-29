@@ -55,3 +55,17 @@ for existing changes and attributions.
 - `examples/webtransport_adapter.rs` used one ratchet for both directions,
   which repeats a key and nonce when both peers send. It now uses
   `DuplexRatchet`.
+- **Behaviour change** — `aunsorm-x509`: every certificate issued with one
+  calibration text carried the same serial number, also under one issuer
+  (RFC 5280 §4.1.2.2 requires them to be unique per issuer). The serial is now
+  derived from the calibration and the certificate's public key.
+  `deterministic_serial_hex` and `deterministic_serial_bytes` are kept but no
+  longer give the serial of a certificate; `certificate_serial_hex` reads it
+  from the certificate, and the CLI's `x509 ca` summaries report that value.
+- `aunsorm-x509`: `verify_certificate_chain` accepted any certificate as an
+  issuer when the signature and names matched, so the holder of an ordinary
+  server certificate could sign a chain for any name. Issuers must now be CAs
+  (`basicConstraints` with `CA:TRUE`, `keyCertSign` when a key usage is
+  present, path length respected). Server certificates state `CA:FALSE`
+  explicitly. Revocation, name constraints and extended key usage are still
+  not evaluated.

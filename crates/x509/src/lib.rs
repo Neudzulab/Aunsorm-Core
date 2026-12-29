@@ -135,7 +135,6 @@ pub fn generate_self_signed(
     let now = OffsetDateTime::now_utc();
     cert_params.not_before = now - Duration::days(1);
     cert_params.not_after = now + Duration::days(i64::from(params.validity_days));
-    cert_params.serial_number = Some(deterministic_serial(&calibration));
     for san in &params.subject_alt_names {
         cert_params.subject_alt_names.push(san.to_san_type()?);
     }
@@ -144,6 +143,7 @@ pub fn generate_self_signed(
     cert_params.custom_extensions.push(calibration_extension);
 
     let key_pair = KeyPair::generate_for(&rcgen::PKCS_ED25519)?;
+    cert_params.serial_number = Some(certificate_serial(&calibration, key_pair.public_key_raw()));
     let certificate = cert_params.self_signed(&key_pair)?;
     let certificate_pem = certificate.pem();
     let private_key_pem = key_pair.serialize_pem();
@@ -155,7 +155,11 @@ pub fn generate_self_signed(
     })
 }
 
-/// Deterministik seri numarası baytlarını üretir.
+/// Kalibrasyondan türetilen 20 baytlık değeri üretir.
+///
+/// Bu değer yalnız kalibrasyona bağlıdır ve artık sertifika seri numarası olarak
+/// kullanılmaz: aynı kalibrasyonla üretilen bütün sertifikalar aynı seriyi taşıyordu.
+/// Bir sertifikanın gerçek seri numarası için [`certificate_serial_hex`] kullanın.
 #[must_use]
 pub fn deterministic_serial_bytes(calibration: &Calibration) -> [u8; 20] {
     let mut hasher = Sha256::new();
@@ -174,8 +178,41 @@ pub fn deterministic_serial_hex(calibration: &Calibration) -> String {
     hex::encode(deterministic_serial_bytes(calibration))
 }
 
-pub(crate) fn deterministic_serial(calibration: &Calibration) -> SerialNumber {
-    SerialNumber::from(deterministic_serial_bytes(calibration).to_vec())
+/// Sertifikaya özgü seri numarasını üretir.
+///
+/// Seri, kalibrasyona ve sertifikanın açık anahtarına bağlıdır. RFC 5280 §4.1.2.2 seri
+/// numarasının her CA için tekil olmasını ister ve iptal kayıtları sertifikayı
+/// (issuer, seri) çiftiyle tanımlar. Açık anahtar her sertifika için yeniden
+/// üretildiğinden seri tekildir ve üretimden önce tahmin edilemez.
+pub(crate) fn certificate_serial(calibration: &Calibration, public_key: &[u8]) -> SerialNumber {
+    let mut hasher = Sha256::new();
+    hasher.update(b"Aunsorm/1.01/x509/serial/v2");
+    hasher.update(calibration.fingerprint());
+    let id = calibration.id.as_str().as_bytes();
+    hasher.update(u64::try_from(id.len()).unwrap_or(u64::MAX).to_be_bytes());
+    hasher.update(id);
+    hasher.update(public_key);
+    let digest = hasher.finalize();
+    let mut serial = [0_u8; 20];
+    serial.copy_from_slice(&digest[..20]);
+    // RFC 5280: pozitif olmalı ve 20 okteti aşmamalı.
+    serial[0] &= 0x7f;
+    SerialNumber::from(serial.to_vec())
+}
+
+/// PEM kodlu bir sertifikanın seri numarasını hex olarak döndürür.
+///
+/// # Errors
+///
+/// PEM ya da sertifika ayrıştırılamazsa `X509Error::ChainParse` döner.
+pub fn certificate_serial_hex(certificate_pem: &str) -> Result<String, X509Error> {
+    use x509_parser::prelude::{FromDer, X509Certificate};
+
+    let parsed =
+        pem::parse(certificate_pem).map_err(|err| X509Error::ChainParse(err.to_string()))?;
+    let (_, certificate) = X509Certificate::from_der(parsed.contents())
+        .map_err(|err| X509Error::ChainParse(err.to_string()))?;
+    Ok(hex::encode(certificate.raw_serial()))
 }
 
 pub(crate) fn build_extension_oid(base: &str, arc: &[u64]) -> Result<Vec<u64>, X509Error> {
