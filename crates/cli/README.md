@@ -117,8 +117,23 @@ doğrulanmamış olabilir; komutu körlemesine yeniden çalıştırmayın. Diğe
 platformlarda mevcut dosya yazım davranışı değişmez.
 
 Durum dosyası anahtar materyali içerir ve diskte şifrelenmez. Tek dosya
-değişimi, paket çıktısı ve replay store ile ortak bir işlem, eşzamanlı
-çalışma garantisi veya eski yedeğe dönme koruması sağlamaz.
+değişimi, paket çıktısı ve replay store ile ortak bir işlem veya eski yedeğe
+dönme koruması sağlamaz.
+
+Aynı durum dosyasını kullanan oturum komutları, dosyanın yanındaki
+`<durum>.lock` dosyası üzerinden sırayla çalışır; kilit dosyası silinmez ve
+bekleme için zaman aşımı yoktur. `session encrypt` paketi ancak ilerletilmiş
+durum diske yazıldıktan sonra yayımlar: durum yazılamazsa paket ortaya
+çıkmaz, paket yazılamazsa o mesaj numarası bir daha kullanılmaz. Kilit
+yalnızca aynı makinedeki süreçler arasında geçerlidir; durum dosyasının
+kopyalanması ya da eski bir yedeğin geri yüklenmesi aynı anahtar ve nonce ile
+ikinci bir paket üretilmesine yol açabilir.
+
+Özel anahtar, tohum ve ACME hesap dosyaları (`--key-out`, JWT anahtar dosyası,
+hesap durumu) Unix'te yalnızca sahibinin okuyabileceği (`0600`) yeni bir dosya
+olarak yazılır ve hedefin yerine konur; hedefteki sembolik bağlantı izlenmez,
+eski dosyanın daha geniş izinleri korunmaz. `-`, `/dev/stdout` ve
+`/dev/fd/N` gibi akış hedeflerine doğrudan yazılır.
 
 Her komutun ayrıntılı yardım sayfasına `--help` ile erişilebilir.
 

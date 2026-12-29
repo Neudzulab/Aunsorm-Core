@@ -83,7 +83,7 @@ use aunsorm_x509::{
         generate_root_ca, issue_intermediate_ca, IntermediateCaParams as X509IntermediateCaParams,
         RootCaParams as X509RootCaParams,
     },
-    compute_key_identifier, deterministic_serial_hex,
+    certificate_serial_hex, compute_key_identifier,
     generate_self_signed as generate_self_signed_cert, prepare_local_https_params,
     LocalHttpsCertParams as X509LocalHttpsParams, SelfSignedCertParams as X509SelfSignedParams,
     SubjectAltName as X509SubjectAltName,
@@ -2138,6 +2138,9 @@ fn handle_session_encrypt(args: &SessionEncryptArgs, strict: bool) -> CliResult<
     let plaintext = fs::read(&args.r#in)?;
     let aad = load_aad(args.aad.as_deref(), args.aad_file.as_deref())?;
 
+    // Two senders loading the same state would seal different messages under
+    // one key and nonce, so the state stays locked from load to publication.
+    let state_lock = ratchet_snapshot::lock(&args.state)?;
     let mut ratchet = load_or_initialize_ratchet(
         &args.state,
         strict,
@@ -2158,9 +2161,10 @@ fn handle_session_encrypt(args: &SessionEncryptArgs, strict: bool) -> CliResult<
     let transcript = packet.transcript_hash(&aad)?;
     let encoded = packet.to_base64()?;
     let output_to_stdout = is_stdout_path(&args.out);
-    write_bytes(&args.out, encoded.as_bytes())?;
-
-    save_ratchet_state(&args.state, &ratchet, SnapshotWrite::Replace)?;
+    publish_after_state_save(&args.out, encoded.as_bytes(), || {
+        save_ratchet_state(&args.state, &ratchet, SnapshotWrite::Replace)
+    })?;
+    drop(state_lock);
 
     if output_to_stdout {
         eprintln!(
@@ -2193,6 +2197,8 @@ fn handle_session_decrypt(args: &SessionDecryptArgs, strict: bool) -> CliResult<
     let packet_b64 = fs::read_to_string(&args.r#in)?;
     let aad = load_aad(args.aad.as_deref(), args.aad_file.as_deref())?;
 
+    // Concurrent receivers must not race on the state and replay store files.
+    let state_lock = ratchet_snapshot::lock(&args.state)?;
     let mut ratchet = load_or_initialize_ratchet(
         &args.state,
         strict,
@@ -2224,6 +2230,7 @@ fn handle_session_decrypt(args: &SessionDecryptArgs, strict: bool) -> CliResult<
     let store_to_stdout = is_stdout_path(&args.store);
     save_replay_store(&args.store, &replay_store)?;
     save_ratchet_state(&args.state, &ratchet, SnapshotWrite::Replace)?;
+    drop(state_lock);
 
     if output_to_stdout || store_to_stdout {
         eprintln!(
@@ -3032,7 +3039,7 @@ fn handle_x509_self_signed(args: &X509SelfSignedArgs) -> CliResult<()> {
     };
     let cert = generate_self_signed_cert(&params)?;
     write_text_file(&args.cert_out, &cert.certificate_pem)?;
-    write_text_file(&args.key_out, &cert.private_key_pem)?;
+    write_secret_text_file(&args.key_out, &cert.private_key_pem)?;
     let log_to_stderr = is_stdout_path(&args.cert_out) || is_stdout_path(&args.key_out);
     if log_to_stderr {
         eprintln!(
@@ -3092,7 +3099,7 @@ fn handle_x509_local_dev(args: &X509LocalDevArgs) -> CliResult<()> {
     let prepared = prepare_local_https_params(&params)?;
     let cert = generate_self_signed_cert(&prepared)?;
     write_text_file(&args.cert_out, &cert.certificate_pem)?;
-    write_text_file(&args.key_out, &cert.private_key_pem)?;
+    write_secret_text_file(&args.key_out, &cert.private_key_pem)?;
 
     let mut dns_entries: Vec<String> = Vec::new();
     dns_entries.push(hostname_trimmed.to_owned());
@@ -3162,10 +3169,10 @@ fn handle_x509_ca_init(args: &X509CaInitArgs) -> CliResult<()> {
     };
     let cert = generate_root_ca(&params)?;
     write_text_file(&args.cert_out, &cert.certificate_pem)?;
-    write_text_file(&args.key_out, &cert.private_key_pem)?;
+    write_secret_text_file(&args.key_out, &cert.private_key_pem)?;
 
-    let (calibration, _) = calib_from_text(&org_salt, &root_section.calibration_text)?;
-    let serial_hex = deterministic_serial_hex(&calibration);
+    // The serial that the certificate actually carries, not a value derived on the side.
+    let serial_hex = certificate_serial_hex(&cert.certificate_pem)?;
     let key_id = compute_key_identifier(&cert.private_key_pem)?;
 
     let report = CaInitReport {
@@ -3248,10 +3255,9 @@ fn handle_x509_ca_issue(args: &X509CaIssueArgs) -> CliResult<()> {
     };
     let cert = issue_intermediate_ca(&params)?;
     write_text_file(&args.cert_out, &cert.certificate_pem)?;
-    write_text_file(&args.key_out, &cert.private_key_pem)?;
+    write_secret_text_file(&args.key_out, &cert.private_key_pem)?;
 
-    let (calibration, _) = calib_from_text(&org_salt, &section.calibration_text)?;
-    let serial_hex = deterministic_serial_hex(&calibration);
+    let serial_hex = certificate_serial_hex(&cert.certificate_pem)?;
     let key_id = compute_key_identifier(&cert.private_key_pem)?;
 
     let report = CaIssueReport {
@@ -3369,7 +3375,7 @@ fn handle_x509_ca_sign_server(args: &X509CaSignServerArgs) -> CliResult<()> {
     let cert = sign_server_cert(&params)?;
 
     write_text_file(&args.cert_out, &cert.certificate_pem)?;
-    write_text_file(&args.key_out, &cert.private_key_pem)?;
+    write_secret_text_file(&args.key_out, &cert.private_key_pem)?;
 
     let log_to_stderr = is_stdout_path(&args.cert_out) || is_stdout_path(&args.key_out);
     let dns_fragment = if extra_dns.is_empty() {
@@ -4003,7 +4009,7 @@ fn load_account_state(path: &Path) -> CliResult<(AcmeAccountState, Ed25519Accoun
 }
 
 fn save_account_state(path: &Path, state: &AcmeAccountState) -> CliResult<()> {
-    write_json_pretty(path, state)
+    write_secret_json_pretty(path, state)
 }
 
 fn write_response_json(path: &Path, body: &str) -> CliResult<()> {
@@ -4487,6 +4493,88 @@ fn save_ratchet_state(path: &Path, ratchet: &SessionRatchet, mode: SnapshotWrite
     ratchet_snapshot::write(path, &persisted, mode)
 }
 
+/// Runs `save_state` and only then makes `data` visible at `path`.
+///
+/// A session packet must not be observable while the state it was sealed
+/// from can still be loaded: a second message sealed from that state would
+/// reuse its key and nonce. A regular file is therefore staged next to its
+/// destination and renamed into place after the save. Stdout and existing
+/// destinations that a rename cannot replace are written after the save.
+fn publish_after_state_save(
+    path: &Path,
+    data: &[u8],
+    save_state: impl FnOnce() -> CliResult<()>,
+) -> CliResult<()> {
+    let staged = if is_stdout_path(path) || !session_output_is_replaceable(path)? {
+        None
+    } else {
+        Some(stage_session_output(path, data)?)
+    };
+    // A failed save drops the staged file, so nothing is published.
+    save_state()?;
+    match staged {
+        Some(staged) => publish_session_output(staged, path)?,
+        None => write_bytes(path, data)?,
+    }
+    Ok(())
+}
+
+/// Whether session output at `path` is published by rename. Anything else
+/// that already exists there (a pipe, a device, a link) is written in place.
+fn session_output_is_replaceable(path: &Path) -> io::Result<bool> {
+    // Reject these before the state advances instead of at the final write.
+    if path.file_name().is_none() || path.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "session output path must name a file",
+        ));
+    }
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(metadata.is_file()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(err) => Err(err),
+    }
+}
+
+/// Writes session output to a temporary file next to `path`.
+fn stage_session_output(path: &Path, data: &[u8]) -> io::Result<tempfile::NamedTempFile> {
+    ensure_parent_dir(path)?;
+    #[cfg(unix)]
+    let created = {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // The same umask-governed mode that a direct write of the packet gets.
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o666))
+            .tempfile_in(sibling_dir(path))
+    };
+    #[cfg(not(unix))]
+    let created = tempfile::NamedTempFile::new_in(sibling_dir(path));
+    let mut staged = created?;
+    staged.write_all(data)?;
+    staged.as_file().sync_all()?;
+    Ok(staged)
+}
+
+/// Moves staged session output to `path`. The ratchet state has advanced by
+/// now, so output that cannot be moved is kept instead of being deleted.
+fn publish_session_output(staged: tempfile::NamedTempFile, path: &Path) -> io::Result<()> {
+    let Err(tempfile::PersistError { error, file }) = staged.persist(path) else {
+        return Ok(());
+    };
+    let kept = match file.keep() {
+        Ok((_, kept)) => format!("; it is kept at {}", kept.display()),
+        Err(_) => String::new(),
+    };
+    Err(io::Error::new(
+        error.kind(),
+        format!(
+            "session state is committed; output could not be moved to {}{kept}: {error}",
+            path.display()
+        ),
+    ))
+}
+
 fn load_replay_store(path: &Path, session_id_b64: &str) -> CliResult<PersistedReplayStore> {
     if path.exists() {
         let json = fs::read_to_string(path)?;
@@ -4536,6 +4624,73 @@ fn write_text_file(path: &Path, contents: &str) -> CliResult<()> {
     ensure_parent_dir(path)?;
     fs::write(path, contents.as_bytes())?;
     Ok(())
+}
+
+/// Whether `path` names a stream rather than a file to create: `-`, or an entry of
+/// `/dev` or `/proc` such as `/dev/stdout` or the `/dev/fd/N` of a process substitution.
+///
+/// A secret is written to these in place. Staging it next to them would put key
+/// material into `/dev`, and the rename would replace the system's own entry.
+fn is_stream_path(path: &Path) -> bool {
+    if is_stdout_path(path) {
+        return true;
+    }
+    // The directory is resolved first, so `dev/stdout` from `/` is recognised too.
+    let directory = fs::canonicalize(sibling_dir(path));
+    directory.is_ok_and(|directory| directory.starts_with("/dev") || directory.starts_with("/proc"))
+}
+
+/// Like `write_json_pretty`, for private keys and seeds: the file is owner-only.
+fn write_secret_json_pretty<T: Serialize>(path: &Path, value: &T) -> CliResult<()> {
+    if is_stream_path(path) {
+        return write_json_pretty(path, value);
+    }
+    ensure_parent_dir(path)?;
+    let json = serde_json::to_string_pretty(value)?;
+    write_secret_file(path, json.as_bytes())?;
+    Ok(())
+}
+
+/// Like `write_text_file`, for private keys: the file is owner-only.
+fn write_secret_text_file(path: &Path, contents: &str) -> CliResult<()> {
+    if is_stream_path(path) {
+        return write_text_file(path, contents);
+    }
+    ensure_parent_dir(path)?;
+    write_secret_file(path, contents.as_bytes())?;
+    Ok(())
+}
+
+/// Directory in which a file that is later renamed over `path` is created.
+fn sibling_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+/// Writes a secret through a new owner-only file that then replaces `path`.
+///
+/// The temporary file is created exclusively with mode 0o600 in the
+/// destination directory and renamed into place, so a symlink at `path` is
+/// replaced rather than followed and the mode of an older file is not kept.
+/// It is removed again if any step fails.
+#[cfg(unix)]
+fn write_secret_file(path: &Path, data: &[u8]) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut file = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o600))
+        .tempfile_in(sibling_dir(path))?;
+    file.write_all(data)?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|err| err.error)?;
+    Ok(())
+}
+
+/// Platforms without Unix modes rely on the directory's access controls.
+#[cfg(not(unix))]
+fn write_secret_file(path: &Path, data: &[u8]) -> io::Result<()> {
+    fs::write(path, data)
 }
 
 fn decode_fixed<const N: usize>(value: &str, context: &'static str) -> CliResult<[u8; N]> {
@@ -4726,7 +4881,7 @@ fn write_jwt_key_file(path: &Path, key: &Ed25519KeyPair) -> CliResult<()> {
         kid: key.kid().to_string(),
         seed: STANDARD.encode(key.signing_key().to_bytes()),
     };
-    write_json_pretty(path, &material)
+    write_secret_json_pretty(path, &material)
 }
 
 fn load_jwt_keypair(path: &Path) -> CliResult<Ed25519KeyPair> {
@@ -6168,6 +6323,8 @@ intermediates:
         handle_x509_ca_init(&init_args).expect("ca init");
         assert!(root_cert.exists());
         assert!(root_key.exists());
+        #[cfg(unix)]
+        assert_eq!(unix_mode(&root_key), 0o600);
         assert!(init_summary.exists());
         assert!(bundle_path.exists());
 
@@ -6175,6 +6332,11 @@ intermediates:
         assert_eq!(init_report.profile_id, "demo");
         assert_eq!(init_report.root_common_name, "Demo Root");
         assert!(init_report.serial_hex.len() >= 10);
+        assert_eq!(
+            init_report.serial_hex,
+            certificate_serial_hex(&fs::read_to_string(&root_cert).expect("root certificate"))
+                .expect("root serial")
+        );
         assert!(init_report.key_id.len() >= 10);
         assert_eq!(
             init_report.bundle_path,
@@ -6199,12 +6361,21 @@ intermediates:
         handle_x509_ca_issue(&issue_args).expect("ca issue");
         assert!(issue_cert.exists());
         assert!(issue_key.exists());
+        #[cfg(unix)]
+        assert_eq!(unix_mode(&issue_key), 0o600);
         assert!(issue_summary.exists());
 
         let issue_report: CaIssueReport = read_json_file(&issue_summary).expect("issue report");
         assert_eq!(issue_report.profile_id, "demo");
         assert_eq!(issue_report.intermediate, "issuing");
         assert!(issue_report.serial_hex.len() >= 10);
+        assert_eq!(
+            issue_report.serial_hex,
+            certificate_serial_hex(&fs::read_to_string(&issue_cert).expect("issued certificate"))
+                .expect("issued serial")
+        );
+        // Every certificate has its own serial, also under one issuer.
+        assert_ne!(issue_report.serial_hex, init_report.serial_hex);
         assert!(issue_report.key_id.len() >= 10);
         assert_eq!(
             issue_report.bundle_path,
@@ -6430,5 +6601,259 @@ intermediates:
         assert!(claims_text.contains("extras: <none>"));
         assert!(claims_text.contains("jwtId: "));
         assert!(!claims_text.contains("jwtId: <none>"));
+    }
+
+    #[cfg(unix)]
+    fn unix_mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        fs::symlink_metadata(path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_file_is_created_owner_only() {
+        let dir = tempdir().expect("dir");
+        let path = dir.path().join("keys").join("tls.key");
+        write_secret_text_file(&path, "private key").expect("write secret");
+
+        assert_eq!(unix_mode(&path), 0o600);
+        assert_eq!(fs::read_to_string(&path).expect("read"), "private key");
+        // No temporary file is left next to the secret.
+        let siblings = fs::read_dir(path.parent().expect("parent")).expect("directory");
+        assert_eq!(siblings.count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_file_replaces_a_file_with_wider_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempdir().expect("dir");
+        let path = dir.path().join("account.json");
+        fs::write(&path, "previous").expect("previous file");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("wide mode");
+        write_secret_json_pretty(&path, &json!({ "seed": "next" })).expect("write secret");
+
+        assert_eq!(unix_mode(&path), 0o600);
+        let written: Value = read_json_file(&path).expect("json");
+        assert_eq!(written["seed"], "next");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_file_replaces_a_symlink_and_leaves_its_target_alone() {
+        let dir = tempdir().expect("dir");
+        let target = dir.path().join("elsewhere");
+        fs::write(&target, "untouched").expect("link target");
+        let path = dir.path().join("tls.key");
+        std::os::unix::fs::symlink(&target, &path).expect("symlink");
+        write_secret_text_file(&path, "private key").expect("write secret");
+
+        assert_eq!(
+            fs::read_to_string(&target).expect("link target"),
+            "untouched"
+        );
+        assert!(fs::symlink_metadata(&path).expect("metadata").is_file());
+        assert_eq!(unix_mode(&path), 0o600);
+        assert_eq!(fs::read_to_string(&path).expect("read"), "private key");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_output_to_a_descriptor_path_is_written_in_place() {
+        use std::os::fd::AsRawFd as _;
+
+        let dir = tempdir().expect("dir");
+        let sink_path = dir.path().join("sink");
+        let sink = fs::File::create(&sink_path).expect("sink");
+        // What a shell passes for `--key-out >(command)`. Nothing may be staged in,
+        // or renamed over an entry of, the descriptor directory.
+        let descriptor = PathBuf::from(format!("/dev/fd/{}", sink.as_raw_fd()));
+        assert!(is_stream_path(&descriptor));
+        assert!(is_stream_path(Path::new("/dev/stdout")));
+        assert!(is_stream_path(Path::new("-")));
+        assert!(!is_stream_path(&sink_path));
+        write_secret_text_file(&descriptor, "private key").expect("write through descriptor");
+
+        assert_eq!(fs::read_to_string(&sink_path).expect("sink"), "private key");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn key_material_writers_create_owner_only_files() {
+        let dir = tempdir().expect("dir");
+        let jwt_key = dir.path().join("jwt.json");
+        let key = Ed25519KeyPair::generate("cli-mode").expect("key");
+        write_jwt_key_file(&jwt_key, &key).expect("jwt key");
+        let account = dir.path().join("account.json");
+        let (_, _, created) = load_or_create_account_state(&account).expect("account state");
+
+        assert!(created);
+        assert_eq!(unix_mode(&jwt_key), 0o600);
+        assert_eq!(unix_mode(&account), 0o600);
+    }
+
+    #[test]
+    fn session_output_is_not_published_when_the_state_save_fails() {
+        let dir = tempdir().expect("dir");
+        let out = dir.path().join("packets").join("packet.b64");
+        let err = publish_after_state_save(&out, b"packet", || Err(CliError::Hkdf))
+            .expect_err("failed save");
+
+        assert!(matches!(err, CliError::Hkdf));
+        assert!(!out.exists());
+        // The staged file is gone as well.
+        let siblings = fs::read_dir(out.parent().expect("parent")).expect("directory");
+        assert_eq!(siblings.count(), 0);
+    }
+
+    #[test]
+    fn session_output_replaces_the_previous_packet_only_after_the_state_save() {
+        let dir = tempdir().expect("dir");
+        let out = dir.path().join("packet.b64");
+        fs::write(&out, "previous").expect("previous packet");
+        let mut visible_during_save = Vec::new();
+        publish_after_state_save(&out, b"next", || {
+            visible_during_save = fs::read(&out)?;
+            Ok(())
+        })
+        .expect("publish");
+
+        assert_eq!(visible_during_save, b"previous");
+        assert_eq!(fs::read(&out).expect("packet"), b"next");
+        assert_eq!(fs::read_dir(dir.path()).expect("directory").count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_output_through_a_link_is_written_in_place_after_the_state_save() {
+        let dir = tempdir().expect("dir");
+        let target = dir.path().join("target");
+        fs::write(&target, "previous").expect("link target");
+        let out = dir.path().join("packet.b64");
+        std::os::unix::fs::symlink(&target, &out).expect("symlink");
+        let mut visible_during_save = Vec::new();
+        publish_after_state_save(&out, b"next", || {
+            visible_during_save = fs::read(&target)?;
+            Ok(())
+        })
+        .expect("publish");
+
+        assert_eq!(visible_during_save, b"previous");
+        assert_eq!(fs::read(&target).expect("link target"), b"next");
+        let link = fs::symlink_metadata(&out).expect("metadata");
+        assert!(link.file_type().is_symlink());
+    }
+
+    #[test]
+    fn session_output_rejects_a_directory_before_the_state_save() {
+        let dir = tempdir().expect("dir");
+        let mut saved = false;
+        let err = publish_after_state_save(dir.path(), b"packet", || {
+            saved = true;
+            Ok(())
+        })
+        .expect_err("directory output");
+
+        assert!(matches!(err, CliError::Io(err) if err.kind() == io::ErrorKind::InvalidInput));
+        assert!(!saved);
+    }
+
+    /// Writes the session fixture files and returns sender arguments for `out`.
+    fn session_encrypt_fixture(dir: &Path, out: &str) -> SessionEncryptArgs {
+        let metadata = SessionMetadata {
+            version: "1.01".to_string(),
+            profile: HeaderProfile {
+                t: 2,
+                m_kib: 32,
+                p: 1,
+            },
+            calib_id: "calib".to_string(),
+            coord_digest: "digest".to_string(),
+            coord_id: Some("coord-123".to_string()),
+            coord: Some([7_u8; 32]),
+            salts: HeaderSalts {
+                password: "pw".to_string(),
+                calibration: "cal".to_string(),
+                chain: "chain".to_string(),
+                coord: "coord".to_string(),
+            },
+            kem: HeaderKem::none(),
+            algorithm: AeadAlgorithm::AesGcm,
+        };
+        let metadata_path = dir.join("metadata.json");
+        write_metadata_file(&metadata_path, &metadata).expect("metadata");
+        let input = dir.join("message.bin");
+        fs::write(&input, b"synthetic session message").expect("message");
+        SessionEncryptArgs {
+            security: SessionSecurityArgs {
+                require_pq_bootstrap: false,
+                require_encrypted_state: false,
+            },
+            metadata: metadata_path,
+            state: dir.join("sender.json"),
+            r#in: input,
+            out: dir.join(out),
+            aad: None,
+            aad_file: None,
+            ratchet_root: Some(STANDARD.encode([9_u8; 32])),
+            ratchet_root_file: None,
+            session_id: Some(STANDARD.encode([4_u8; 16])),
+        }
+    }
+
+    fn packet_message_no(path: &Path) -> u64 {
+        let packet = fs::read_to_string(path).expect("packet");
+        let header = peek_header(packet.trim()).expect("header");
+        header.session.expect("session header").message_no
+    }
+
+    #[test]
+    fn session_encrypt_advances_the_state_for_every_published_packet() {
+        let dir = tempdir().expect("dir");
+        let args = session_encrypt_fixture(dir.path(), "packet.b64");
+
+        // The second run also shows that the first one released its lock.
+        for message_no in 0..2_u64 {
+            handle_session_encrypt(&args, false).expect("session encrypt");
+            assert_eq!(packet_message_no(&args.out), message_no);
+            let saved =
+                load_or_initialize_ratchet(&args.state, false, None, None, None).expect("state");
+            assert_eq!(saved.message_no(), message_no + 1);
+        }
+        // Metadata, message, state, state lock and packet: nothing staged remains.
+        assert_eq!(fs::read_dir(dir.path()).expect("directory").count(), 5);
+    }
+
+    #[test]
+    fn concurrent_session_encrypt_runs_never_share_a_message_number() {
+        let dir = tempdir().expect("dir");
+        let runs: Vec<_> = (0..4)
+            .map(|run| session_encrypt_fixture(dir.path(), &format!("packet-{run}.b64")))
+            .collect();
+        let outputs: Vec<PathBuf> = runs.iter().map(|args| args.out.clone()).collect();
+        let workers: Vec<_> = runs
+            .into_iter()
+            .map(|args| {
+                thread::spawn(move || {
+                    handle_session_encrypt(&args, false).map_err(|err| err.to_string())
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().expect("worker").expect("session encrypt");
+        }
+
+        let mut message_numbers = Vec::new();
+        for out in &outputs {
+            message_numbers.push(packet_message_no(out));
+        }
+        message_numbers.sort_unstable();
+        assert_eq!(message_numbers, [0, 1, 2, 3]);
     }
 }

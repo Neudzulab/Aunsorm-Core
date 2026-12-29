@@ -69,3 +69,14 @@ for existing changes and attributions.
   present, path length respected). Server certificates state `CA:FALSE`
   explicitly. Revocation, name constraints and extended key usage are still
   not evaluated.
+- `aunsorm-cli`, `aunsorm-acme`: private keys, JWT seeds and ACME account
+  keys were written with the default file mode (usually world readable) and
+  through an existing symlink. On Unix they are now written to a new
+  owner-only (`0600`) file that replaces the destination. `-`, `/dev/stdout`
+  and `/dev/fd/N` are written in place.
+- `aunsorm-cli`: two `session encrypt` runs on one state file could seal
+  different messages under the same key and nonce, and a packet was published
+  before the advanced state was saved, so a failed save had the same effect on
+  the next run. Session commands now hold an exclusive lock on
+  `<state>.lock`, and the packet is published only after the state is on
+  disk. Restoring or copying a state file still repeats message numbers.
