@@ -38,6 +38,7 @@
 mod acme;
 mod clock_refresh;
 mod config;
+mod egress;
 mod error;
 pub(crate) mod fabric;
 mod jobs;

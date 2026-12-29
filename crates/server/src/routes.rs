@@ -59,6 +59,29 @@ mod acme;
 static REGISTERED_DEVICES: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 static QUIC_REPLAY_GRACE_TRACKER: Mutex<Option<GraceReplayTracker>> = Mutex::new(None);
 
+/// `SERVICE_MODE` için tanınan adlar.
+///
+/// `crypto-service`, `x509-service`, `kms-service`, `pqc-service`, `metrics-service` ve
+/// `cli-gateway` için ayrı bir yönlendirici yoktur; geriye dönük uyumluluk gereği tüm uç
+/// noktaları açarlar. Listede olmayan bir ad ise yazım hatasıdır.
+pub(crate) const KNOWN_SERVICE_MODES: [&str; 15] = [
+    "gateway",
+    "auth-service",
+    "crypto-service",
+    "x509-service",
+    "kms-service",
+    "mdm-service",
+    "id-service",
+    "acme-service",
+    "pqc-service",
+    "rng-service",
+    "blockchain-service",
+    "e2ee-service",
+    "metrics-service",
+    "cli-gateway",
+    "sfu-service",
+];
+
 fn service_mode_from_binary_name(name: &str) -> Option<&'static str> {
     match name {
         "aunsorm-gateway" => Some("gateway"),
@@ -270,8 +293,8 @@ use crate::quic::datagram::{AudioPcmDatagram, DatagramChannel, MAX_PAYLOAD_BYTES
 #[cfg(feature = "http3-experimental")]
 use crate::quic::{build_alt_svc_header_value, spawn_http3_poc, ALT_SVC_MAX_AGE};
 use crate::state::{
-    AuditProofDocument, ClockHealthStatus, RefreshTokenRecord, ServerState, ANTARYON_CLIENT_ID,
-    ANTARYON_RESERVED_PREFIX, ANTARYON_SUBJECT_PREFIX,
+    AuditProofDocument, ClockHealthStatus, MfaOutcome, RefreshTokenRecord, ServerState,
+    ANTARYON_CLIENT_ID, ANTARYON_RESERVED_PREFIX, ANTARYON_SUBJECT_PREFIX,
 };
 use crate::transparency::TransparencyEvent as LedgerTransparencyEvent;
 use crate::webhook::ClientContext;
@@ -1016,6 +1039,10 @@ async fn http3_capabilities(
 
 const APPLICATION_JOSE_JSON: &str = "application/jose+json";
 
+/// ACME JWS gövdeleri (hesap anahtarı, CSR, sertifika) birkaç kilobaytı geçmez.
+/// Sınır, sıkıştırılmış tek bir isteğin belleği tüketmesini engeller.
+const ACME_MAX_BODY_BYTES: usize = 64 * 1024;
+
 fn is_jose_content_type(headers: &HeaderMap) -> bool {
     headers
         .get(header::CONTENT_TYPE)
@@ -1124,7 +1151,7 @@ async fn acme_new_account(
         return acme_problem_response(&problem, &nonce);
     }
 
-    let body_bytes = match to_bytes(body, usize::MAX).await {
+    let body_bytes = match to_bytes(body, ACME_MAX_BODY_BYTES).await {
         Ok(bytes) => bytes,
         Err(err) => {
             let nonce = service.next_nonce().await;
@@ -1169,7 +1196,7 @@ async fn acme_account_lookup(
         return acme_problem_response(&problem, &nonce);
     }
 
-    let body_bytes = match to_bytes(body, usize::MAX).await {
+    let body_bytes = match to_bytes(body, ACME_MAX_BODY_BYTES).await {
         Ok(bytes) => bytes,
         Err(err) => {
             let nonce = service.next_nonce().await;
@@ -1210,7 +1237,7 @@ async fn acme_new_order(State(state): State<Arc<ServerState>>, request: Request<
         return acme_problem_response(&problem, &nonce);
     }
 
-    let body_bytes = match to_bytes(body, usize::MAX).await {
+    let body_bytes = match to_bytes(body, ACME_MAX_BODY_BYTES).await {
         Ok(bytes) => bytes,
         Err(err) => {
             let nonce = service.next_nonce().await;
@@ -1255,7 +1282,7 @@ async fn acme_order_status(
         return acme_problem_response(&problem, &nonce);
     }
 
-    let body_bytes = match to_bytes(body, usize::MAX).await {
+    let body_bytes = match to_bytes(body, ACME_MAX_BODY_BYTES).await {
         Ok(bytes) => bytes,
         Err(err) => {
             let nonce = service.next_nonce().await;
@@ -1300,7 +1327,7 @@ async fn acme_finalize_order(
         return acme_problem_response(&problem, &nonce);
     }
 
-    let body_bytes = match to_bytes(body, usize::MAX).await {
+    let body_bytes = match to_bytes(body, ACME_MAX_BODY_BYTES).await {
         Ok(bytes) => bytes,
         Err(err) => {
             let nonce = service.next_nonce().await;
@@ -1368,7 +1395,7 @@ async fn acme_revoke_certificate(
         return acme_problem_response(&problem, &nonce);
     }
 
-    let body_bytes = match to_bytes(body, usize::MAX).await {
+    let body_bytes = match to_bytes(body, ACME_MAX_BODY_BYTES).await {
         Ok(bytes) => bytes,
         Err(err) => {
             let nonce = service.next_nonce().await;
@@ -1966,6 +1993,33 @@ async fn verify_token_for_audience(
 ) -> JwtVerifyResponse {
     tracing::info!("ROUTES.RS: verifying token with expected audience {expected_audience}");
 
+    // Bu değerler tekrar (replay) ad alanına girer ve JTI kaydıyla birlikte saklanır;
+    // çağıranın serbest metni sınırsız büyüyen kayıtlara dönüşmemelidir.
+    let contract_values = [
+        request.token_purpose.as_deref(),
+        request.token_intent.as_deref(),
+        request.transport.as_deref(),
+    ];
+    if !contract_values
+        .into_iter()
+        .flatten()
+        .all(is_valid_contract_value)
+    {
+        return JwtVerifyResponse {
+            valid: false,
+            payload: None,
+            error: Some("tokenPurpose/tokenIntent/transport değeri geçersiz".to_string()),
+            replay: Some(ReplayDiagnostics {
+                jti: None,
+                sub: None,
+                room_id: None,
+                purpose: None,
+                transport: None,
+                reason: "contract-value-invalid".to_string(),
+            }),
+        };
+    }
+
     let token = request.token.trim();
     let normalized_token = sanitize_token_input(token);
     let request_purpose = resolve_token_purpose(&request);
@@ -2383,6 +2437,17 @@ fn build_jwt_payload(
     };
 
     Ok((payload, room_id))
+}
+
+/// Amaç/aktarım etiketleri kısa, sabit bir alfabeden oluşur.
+const MAX_CONTRACT_VALUE_BYTES: usize = 64;
+
+fn is_valid_contract_value(value: &str) -> bool {
+    let value = value.trim();
+    value.len() <= MAX_CONTRACT_VALUE_BYTES
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':' | b'/')
+        })
 }
 
 fn normalize_contract_value(value: Option<&str>) -> Option<String> {
@@ -3454,6 +3519,11 @@ fn normalize_scope(
     Ok(Some(normalized.join(" ")))
 }
 
+/// `state` çağırana geri verilen opak bir değerdir; sunucu yalnız beş dakika saklar.
+const MAX_OAUTH_STATE_BYTES: usize = 512;
+/// Özne kimliği uzunluk sınırı.
+const MAX_OAUTH_SUBJECT_BYTES: usize = 256;
+
 pub async fn begin_auth(
     State(state): State<Arc<ServerState>>,
     Json(payload): Json<OAuthBeginRequest>,
@@ -3497,6 +3567,9 @@ pub async fn begin_auth(
     }
 
     if let Some(state_value) = &payload.state {
+        if state_value.len() > MAX_OAUTH_STATE_BYTES {
+            return Err(ApiError::invalid_request("state değeri çok uzun"));
+        }
         if state_value.chars().any(char::is_control) {
             return Err(ApiError::invalid_request(
                 "state kontrol karakteri içeremez",
@@ -3507,6 +3580,9 @@ pub async fn begin_auth(
     let normalized_scope = normalize_scope(payload.scope.as_deref(), client.allowed_scopes())?;
 
     let subject = if let Some(subject) = payload.subject {
+        if subject.len() > MAX_OAUTH_SUBJECT_BYTES {
+            return Err(ApiError::invalid_request("subject değeri çok uzun"));
+        }
         if subject.chars().any(char::is_control) {
             return Err(ApiError::invalid_request(
                 "subject kontrol karakteri içeremez",
@@ -3595,7 +3671,12 @@ pub async fn begin_auth(
             refresh_ttl,
             payload.code_challenge,
         )
-        .await;
+        .await
+        .ok_or_else(|| {
+            ApiError::too_many_requests(
+                "Bekleyen yetkilendirme isteği sınırı doldu; daha sonra yeniden deneyin",
+            )
+        })?;
 
     state
         .record_audit_event(
@@ -3761,8 +3842,15 @@ pub async fn exchange_token(
                     .as_deref()
                     .ok_or_else(|| ApiError::invalid_grant("MFA kodu gereklidir"))?;
                 match state.verify_mfa_code(&auth_request.subject, provided, now) {
-                    Ok(true) => true,
-                    Ok(false) => return Err(ApiError::invalid_grant("MFA doğrulaması başarısız")),
+                    Ok(MfaOutcome::Accepted) => true,
+                    Ok(MfaOutcome::Rejected) => {
+                        return Err(ApiError::invalid_grant("MFA doğrulaması başarısız"))
+                    }
+                    Ok(MfaOutcome::Locked) => {
+                        return Err(ApiError::too_many_requests(
+                            "Çok fazla başarısız MFA denemesi; daha sonra yeniden deneyin",
+                        ))
+                    }
                     Err(err) => {
                         return Err(ApiError::server_error(format!(
                             "MFA doğrulaması tamamlanamadı: {err}"
@@ -3885,13 +3973,18 @@ pub async fn exchange_token(
                 .oauth_client(client_id)
                 .ok_or_else(|| ApiError::invalid_client("client_id kayıtlı değil"))?;
 
-            // Verify client_secret if the client has one configured
-            if let Some(secret) = &client_secret {
-                if !client.verify_secret(secret.trim()) {
-                    return Err(ApiError::invalid_client("client_secret geçersiz"));
-                }
-            } else if client.has_secret() {
-                return Err(ApiError::invalid_client("client_secret gereklidir"));
+            // RFC 6749 §4.4: bu akış yalnız gizli (confidential) istemcilere açıktır.
+            // Gizli anahtarı olmayan istemci kimliğini kanıtlayamaz ve token basamaz.
+            if !client.has_secret() {
+                return Err(ApiError::invalid_client(
+                    "client_credentials yalnız gizli anahtarlı istemcilerle kullanılabilir",
+                ));
+            }
+            let secret = client_secret
+                .as_deref()
+                .ok_or_else(|| ApiError::invalid_client("client_secret gereklidir"))?;
+            if !client.verify_secret(secret.trim()) {
+                return Err(ApiError::invalid_client("client_secret geçersiz"));
             }
 
             let role = extras
@@ -4361,12 +4454,19 @@ pub async fn revoke_token(
     if token.is_empty() {
         return Err(ApiError::invalid_request("token gereklidir"));
     }
+    // RFC 7009 §2.1: tanınmayan ipucu yok sayılır. Çağıranın verdiği serbest metin
+    // denetim kaydına yazılmaz.
     let hint = request
         .token_type_hint
-        .as_ref()
-        .map(|value| value.trim().to_lowercase());
+        .as_deref()
+        .map(str::trim)
+        .and_then(|value| {
+            ["access_token", "refresh_token"]
+                .into_iter()
+                .find(|known| value.eq_ignore_ascii_case(known))
+        });
 
-    if hint.as_deref() != Some("access_token") {
+    if hint != Some("access_token") {
         state
             .revoke_refresh_token_with_webhook(token)
             .await
@@ -4375,7 +4475,7 @@ pub async fn revoke_token(
             })?;
     }
 
-    if hint.as_deref() != Some("refresh_token") {
+    if hint != Some("refresh_token") {
         if let Ok(claims) = verify_without_replay(
             &state,
             token,
@@ -4432,9 +4532,9 @@ pub async fn revoke_token(
     state
         .record_audit_event(
             "oauth.revoke",
-            hint.as_deref().unwrap_or("anonymous"),
+            hint.unwrap_or("anonymous"),
             AuditOutcome::Success,
-            format!("oauth://revoke?hint={}", hint.clone().unwrap_or_default()),
+            format!("oauth://revoke?hint={}", hint.unwrap_or_default()),
         )
         .await;
 
@@ -5025,29 +5125,33 @@ pub async fn transparency_tree(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
 ) -> Response {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-
-    // Get the actual transparency tree snapshot from the state
+    // Yanıt, sunucunun gerçek anahtar şeffaflığı defterinden üretilir. Burada sabit bir
+    // ağaç başı ve uydurma tek bir kayıt dönülüyordu; bu uca güvenen bir denetçi, anahtar
+    // değişse bile hiçbir fark göremezdi.
     let snapshot = state.transparency_tree_snapshot().await;
-    let transcript_hash = snapshot
-        .transcript_hash()
-        .expect("transcript hash")
-        .map(hex::encode);
-
+    let transcript_hash = match snapshot.transcript_hash() {
+        Ok(hash) => hash.map(hex::encode),
+        Err(err) => {
+            return ApiError::server_error(format!("Şeffaflık transkripti hesaplanamadı: {err}"))
+                .into_response();
+        }
+    };
+    let records = snapshot
+        .records
+        .iter()
+        .map(|record| TransparencyRecord {
+            sequence: record.sequence,
+            timestamp: record.timestamp,
+            key_id: record.event.key_id.clone(),
+            action: record.event.action.to_string(),
+        })
+        .collect();
     let response = TransparencyResponse {
-        domain: "aunsorm-server".to_string(),
-        tree_head: "abc123def456".to_string(),
-        latest_sequence: 1,
+        domain: snapshot.domain.clone(),
+        tree_head: hex::encode(snapshot.head),
+        latest_sequence: snapshot.latest_sequence(),
         transcript_hash,
-        records: vec![TransparencyRecord {
-            sequence: 1,
-            timestamp: now,
-            key_id: "test".to_string(),
-            action: "publish".to_string(),
-        }],
+        records,
     };
 
     respond_with_conditional_etag(StatusCode::OK, response, headers)
@@ -5189,6 +5293,13 @@ fn build_service_mode_router(service_mode: Option<&str>) -> Router<Arc<ServerSta
                 .route("/http3/capabilities", get(http3_capabilities));
         }
         _ => {
+            if let Some(unknown) = service_mode.filter(|mode| !KNOWN_SERVICE_MODES.contains(mode)) {
+                // Strict kipte bu durum açılışta yapılandırma hatasıdır (bkz. ServerConfig).
+                tracing::warn!(
+                    service_mode = unknown,
+                    "SERVICE_MODE tanınmıyor; servis TÜM uç noktalarıyla açılıyor"
+                );
+            }
             tracing::info!(
                 "🔧 Building DEFAULT routes for service_mode: {:?}",
                 service_mode
@@ -5477,6 +5588,33 @@ mod service_mode_detection_tests {
     }
 
     #[test]
+    fn every_inferred_service_mode_is_a_known_mode() {
+        for binary in [
+            "aunsorm-gateway",
+            "aunsorm-auth",
+            "aunsorm-crypto",
+            "aunsorm-x509",
+            "aunsorm-kms",
+            "aunsorm-mdm",
+            "aunsorm-id",
+            "aunsorm-acme",
+            "aunsorm-pqc",
+            "aunsorm-rng",
+            "aunsorm-blockchain",
+            "aunsorm-e2ee",
+            "aunsorm-metrics",
+            "aunsorm-cli-gateway",
+        ] {
+            let mode = service_mode_from_binary_name(binary).expect(binary);
+            assert!(super::KNOWN_SERVICE_MODES.contains(&mode), "{binary}");
+        }
+        for port in 50010..=50023 {
+            let mode = service_mode_from_port(port).expect("mapped port");
+            assert!(super::KNOWN_SERVICE_MODES.contains(&mode), "{port}");
+        }
+    }
+
+    #[test]
     fn detect_service_mode_prefers_explicit_env_value() {
         let _lock = ENV_MUTEX.lock().unwrap();
         let _service_mode_guard = EnvVarGuard::new("SERVICE_MODE");
@@ -5698,17 +5836,47 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
     Ok(())
 }
 
-/// Endpoint validation handler for testing connectivity and responses
+/// Bir uç doğrulamasında geri verilen yanıt gövdesinin üst sınırı.
+const ENDPOINT_VALIDATION_MAX_BODY_BYTES: usize = 1024 * 1024;
+
+/// Endpoint validation handler for testing connectivity and responses.
+///
+/// Yalnız servis kimliği doğrulanmış çağıranlara açıktır (`service_auth`) ve yalnız
+/// genel adreslere bağlanır; yönlendirmeler izlenmez. Aksi halde iç ağdaki
+/// servisleri ve bulut metadata uçlarını okuyan açık bir vekil olurdu.
 #[allow(clippy::cognitive_complexity)]
 async fn validate_endpoint(Json(payload): Json<EndpointValidationRequest>) -> impl IntoResponse {
-    use reqwest;
+    let target = match crate::egress::resolve_public_target(&payload.url).await {
+        Ok(target) => target,
+        Err(err) => {
+            tracing::warn!(reason = %err, "endpoint validation target refused");
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(EndpointValidationResponse {
+                    success: false,
+                    status_code: 0,
+                    headers: None,
+                    body: None,
+                    error: Some(format!("hedef reddedildi: {err}")),
+                }),
+            )
+                .into_response();
+        }
+    };
 
-    tracing::info!("🔍 Validating endpoint: {} {}", payload.method, payload.url);
+    tracing::info!(
+        method = %payload.method,
+        host = target.url.host_str().unwrap_or_default(),
+        "🔍 Validating endpoint"
+    );
 
-    let client = match reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
-        .build()
-    {
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some((domain, addresses)) = &target.pinned {
+        builder = builder.resolve_to_addrs(domain, addresses);
+    }
+    let client = match builder.build() {
         Ok(client) => client,
         Err(e) => {
             tracing::error!("Failed to create HTTP client: {}", e);
@@ -5725,7 +5893,7 @@ async fn validate_endpoint(Json(payload): Json<EndpointValidationRequest>) -> im
         _ => return (StatusCode::BAD_REQUEST, "Unsupported HTTP method").into_response(),
     };
 
-    let request = client.request(method, &payload.url);
+    let request = client.request(method, target.url);
 
     let request = if let Some(body) = payload.body {
         request.body(body)
@@ -5749,7 +5917,7 @@ async fn validate_endpoint(Json(payload): Json<EndpointValidationRequest>) -> im
     };
 
     match request.send().await {
-        Ok(response) => {
+        Ok(mut response) => {
             let status = response.status().as_u16();
             let headers: std::collections::HashMap<String, String> = response
                 .headers()
@@ -5757,7 +5925,16 @@ async fn validate_endpoint(Json(payload): Json<EndpointValidationRequest>) -> im
                 .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
                 .collect();
 
-            let body = response.text().await.unwrap_or_default();
+            let mut collected = Vec::new();
+            while let Ok(Some(chunk)) = response.chunk().await {
+                let room = ENDPOINT_VALIDATION_MAX_BODY_BYTES - collected.len();
+                if chunk.len() >= room {
+                    collected.extend_from_slice(&chunk[..room]);
+                    break;
+                }
+                collected.extend_from_slice(&chunk);
+            }
+            let body = String::from_utf8_lossy(&collected).into_owned();
 
             Json(EndpointValidationResponse {
                 success: true,
@@ -5879,12 +6056,19 @@ fn jwt_key_id_policy_matches_replay_and_stateless_paths() {
     claims
         .extras
         .insert("clientId".into(), Value::from("service-client"));
-    let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).expect("service claims"));
-    let sign = |header: &[u8]| {
+    let sign_claims = |claims: &Claims, header: &[u8]| {
+        let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).expect("service claims"));
         let input = format!("{}.{payload}", URL_SAFE_NO_PAD.encode(header));
         let signature = key.signing_key().sign(input.as_bytes()).to_bytes();
         format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature))
     };
+    // A token without `exp` never expires; both verifiers must refuse it.
+    let unbounded = sign_claims(
+        &claims,
+        br#"{"alg":"EdDSA","typ":"JWT","kid":"test-server"}"#,
+    );
+    claims.set_expiration_from_now(std::time::Duration::from_secs(600));
+    let sign = |header: &[u8]| sign_claims(&claims, header);
     let missing = sign(br#"{"alg":"EdDSA","typ":"JWT"}"#);
     let known = sign(br#"{"alg":"EdDSA","typ":"JWT","kid":"test-server"}"#);
     let options = VerificationOptions {
@@ -5895,6 +6079,10 @@ fn jwt_key_id_policy_matches_replay_and_stateless_paths() {
         let state = build_test_state_with_key(key.clone(), required);
         let stateless = state.stateless_verifier().expect("stateless verifier");
         for verifier in [state.verifier(), &stateless] {
+            assert!(matches!(
+                verifier.verify(&unbounded, &options),
+                Err(JwtError::InvalidClaim("exp", _))
+            ));
             if required {
                 assert!(matches!(
                     verifier.verify(&missing, &options),

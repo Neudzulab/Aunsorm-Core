@@ -198,9 +198,42 @@ async fn exchange_code_error(app: &mut Router, payload: Value, expected: StatusC
     })
 }
 
+/// Token for the confidential service client. Introspection is only served to service
+/// callers; outside strict mode the client's development secret is in effect.
+async fn service_bearer(app: &mut Router) -> String {
+    let payload = json!({
+        "grant_type": "client_credentials",
+        "client_id": "service-client",
+        "client_secret": "aunsorm-service-secret"
+    });
+    let response = post_json(app, "/oauth/token", payload).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let token: TokenResponse = serde_json::from_slice(&body).expect("service token");
+    token.access_token
+}
+
 async fn introspect_token(app: &mut Router, token: &str) -> IntrospectResponse {
     let payload = json!({ "token": token });
-    let response = post_json(app, "/oauth/introspect", payload).await;
+    // Without a service caller the endpoint answers 401.
+    let anonymous = post_json(app, "/oauth/introspect", payload.clone()).await;
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+    let bearer = service_bearer(app).await;
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/introspect")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {bearer}"))
+                .body(Body::from(payload.to_string()))
+                .expect("request"),
+        )
+        .await
+        .expect("response");
     assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), usize::MAX)
         .await

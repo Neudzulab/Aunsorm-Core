@@ -165,6 +165,42 @@ struct StrictMode {
 }
 
 /// `AUNSORM_STRICT_CLOCK` değerini çözer; tanımsız ya da tanınmıyorsa strict kipi izler.
+/// `AUNSORM_STRICT` değerini yorumlar.
+///
+/// Tanınmayan bir değer sessizce "kapalı" sayılmaz: yanlış yazılmış bir bayrağın
+/// üretimi geliştirme varsayılanlarıyla çalıştırmaması için yapılandırma hatasıdır.
+/// Strict kipte, açıkça verilmiş ama tanınmayan `SERVICE_MODE` yapılandırma hatasıdır.
+///
+/// Tanınmayan ad varsayılan yönlendiriciye düşer ve servisi bütün uç noktalarıyla açar;
+/// yanlış yazılmış bir ad, yalnız tek bir işi yapması beklenen servisi sessizce
+/// token, ACME ve MDM uçlarıyla yayınlardı.
+fn validate_service_mode(strict: bool, raw: Option<&str>) -> Result<(), ServerError> {
+    let Some(mode) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(());
+    };
+    if !strict || crate::routes::KNOWN_SERVICE_MODES.contains(&mode) {
+        return Ok(());
+    }
+    Err(ServerError::Configuration(format!(
+        "SERVICE_MODE tanınmıyor: {mode:?} (beklenen: {})",
+        crate::routes::KNOWN_SERVICE_MODES.join(", ")
+    )))
+}
+
+fn strict_from_env(raw: Option<String>) -> Result<bool, ServerError> {
+    let Some(raw) = raw else {
+        return Ok(false);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "false" | "no" | "off" => Ok(false),
+        "1" | "true" | "yes" | "on" => Ok(true),
+        other => Err(ServerError::Configuration(format!(
+            "AUNSORM_STRICT değeri tanınmıyor: {other:?} \
+             (1/true/yes/on veya 0/false/no/off bekleniyor)"
+        ))),
+    }
+}
+
 fn strict_clock_from_env(strict: bool, raw: Option<String>) -> bool {
     match raw
         .as_deref()
@@ -543,9 +579,16 @@ impl ServerConfig {
             .ok()
             .and_then(|value| value.parse::<u64>().ok())
             .map_or_else(|| Duration::from_secs(3600), Duration::from_secs);
-        let strict = env::var("AUNSORM_STRICT")
-            .map(|value| matches!(value.as_str(), "1" | "true" | "TRUE"))
-            .unwrap_or(false);
+        let strict = match env::var("AUNSORM_STRICT") {
+            Ok(raw) => strict_from_env(Some(raw))?,
+            Err(env::VarError::NotPresent) => strict_from_env(None)?,
+            Err(env::VarError::NotUnicode(_)) => {
+                return Err(ServerError::Configuration(
+                    "AUNSORM_STRICT geçerli unicode değil".to_string(),
+                ));
+            }
+        };
+        validate_service_mode(strict, env::var("SERVICE_MODE").ok().as_deref())?;
         let strict_clock = strict_clock_from_env(strict, env::var("AUNSORM_STRICT_CLOCK").ok());
         if strict && !strict_clock {
             tracing::warn!(
@@ -1201,6 +1244,51 @@ fn previous_ml_dsa_settings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_mode_refuses_an_unrecognised_service_mode() {
+        assert!(validate_service_mode(true, None).is_ok());
+        assert!(validate_service_mode(true, Some("  ")).is_ok());
+        assert!(validate_service_mode(true, Some(" auth-service ")).is_ok());
+        assert!(validate_service_mode(true, Some("metrics-service")).is_ok());
+        assert!(matches!(
+            validate_service_mode(true, Some("auth_service")),
+            Err(ServerError::Configuration(_))
+        ));
+        assert!(matches!(
+            validate_service_mode(true, Some("Auth-Service")),
+            Err(ServerError::Configuration(_))
+        ));
+        // Strict dışında yalnız uyarı verilir; mevcut kurulumlar bozulmaz.
+        assert!(validate_service_mode(false, Some("auth_service")).is_ok());
+    }
+
+    #[test]
+    fn strict_flag_accepts_common_spellings_and_rejects_unknown_values() {
+        assert!(!strict_from_env(None).expect("absent"));
+        for value in ["", "  ", "0", "false", "FALSE", "no", "Off", " off "] {
+            assert!(
+                !strict_from_env(Some(value.to_owned())).expect("off"),
+                "{value:?}"
+            );
+        }
+        for value in ["1", "true", "TRUE", "True", " yes ", "on", "ON\n"] {
+            assert!(
+                strict_from_env(Some(value.to_owned())).expect("on"),
+                "{value:?}"
+            );
+        }
+        // A misspelt flag must stop the server instead of silently running relaxed.
+        for value in ["enabled", "2", "strict", "tru"] {
+            assert!(
+                matches!(
+                    strict_from_env(Some(value.to_owned())),
+                    Err(ServerError::Configuration(_))
+                ),
+                "{value:?}"
+            );
+        }
+    }
 
     #[test]
     fn jwt_key_id_policy_defaults_off_and_rejects_invalid_values() {

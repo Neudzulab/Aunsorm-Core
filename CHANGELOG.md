@@ -55,6 +55,61 @@ for existing changes and attributions.
 - `examples/webtransport_adapter.rs` used one ratchet for both directions,
   which repeats a key and nonce when both peers send. It now uses
   `DuplexRatchet`.
+- **Breaking for public clients** — `aunsorm-server`: `client_credentials` is
+  only served to clients that hold a secret (RFC 6749 §4.4). A client without
+  one could ask for a signed token for any subject and any of its roles;
+  `takemdm-auth` is such a client while `AUNSORM_TAKEMDM_CLIENT_SECRET` is
+  unset, and its `admin` role needs no second factor. Set that variable (and
+  the matching secret in TakeMDM) before upgrading, otherwise TakeMDM's
+  service login is refused.
+- `aunsorm-server`: access tokens issued by the server must carry `exp` to be
+  accepted by its own verifiers.
+- `aunsorm-server`: `POST /oauth/revoke` failed for every refresh token on the
+  SQLite ledger because of a malformed query, so revoked refresh tokens stayed
+  usable. Expired refresh tokens are now removed as new ones are stored;
+  before, they were kept until used.
+- `aunsorm-server`: `POST /validate/endpoint` (gateway mode) fetched any URL
+  for unauthenticated callers and returned the response. It now requires a
+  service caller, connects only to public addresses that are pinned for the
+  request, follows no redirects and caps the returned body at 1 MiB.
+- `aunsorm-server`: a second factor is single use and limited to five failed
+  attempts per subject, followed by a lockout that doubles from one minute to
+  one hour (`429`). Pending authorization requests are capped, and `state`,
+  `subject`, `token_type_hint` and the verification contract values are
+  length- and character-checked.
+- `aunsorm-server`: a service token revoked on an instance is refused by that
+  instance's service authentication. It was accepted until it expired.
+- `aunsorm-server` ACME: a certificate carries the names of its order and a
+  fixed server-authentication profile. The subject, key usage, extended key
+  usage and any extra name were copied from the request before, and the
+  validity was whatever the order asked for; it is now at most 90 days with
+  one hour of backdating. The request must list exactly the order's names.
+  Request bodies are capped at 64 KiB and outstanding nonces at 16 384.
+  Identifier ownership is still not validated: do not trust this CA outside a
+  closed deployment.
+- `aunsorm-server`: concurrent appends to the SQLite transparency log could
+  compute the same index, which failed one of them. The read and the insert
+  now share one transaction.
+- `AUNSORM_STRICT` is read the same way everywhere: `1`, `true`, `yes`, `on`
+  enable it; unset, empty, `0`, `false`, `no`, `off` disable it. Any other
+  value stops `aunsorm-server` and `aunsorm-kms` with a configuration error
+  and counts as strict in `aunsorm-pqc`, the CLI and `aunsorm-wasm`. Before,
+  `aunsorm-server` treated every unknown value as off, and the crates
+  disagreed on `yes` and on surrounding whitespace.
+- `aunsorm-server`: in strict mode an unrecognised `SERVICE_MODE` is a
+  configuration error. It selected the router that serves every endpoint.
+- `docker/compose.zasian-stack.yaml`: the unused PostgreSQL service no longer
+  starts by default, has no default password and publishes its port on
+  `127.0.0.1` only. A database created earlier keeps the old password
+  `aunsorm_secret`; change it or remove the volume.
+- `aunsorm-server`: `GET /transparency/tree` returned a fixed tree head
+  (`abc123def456`) and one made-up record, whatever keys the server had
+  published. It now serves the server's key-transparency log.
+- `aunsorm-server`: outside strict mode the server still accepts the
+  development service-client secret and the development TOTP secret of the
+  default admin subject, both of which are part of the public source. It now
+  logs a warning for each at startup; `.env.example` states that production
+  must set `AUNSORM_STRICT=1`.
 - **Behaviour change** — `aunsorm-x509`: every certificate issued with one
   calibration text carried the same serial number, also under one issuer
   (RFC 5280 §4.1.2.2 requires them to be unique per issuer). The serial is now

@@ -17,7 +17,7 @@
 #   50010 — nginx Gateway (MyeOffice nginx → host.docker.internal:50010 → gateway → auth-service)
 #   50011 — auth-service doğrudan host erişimi
 #   50021 — e2ee-service doğrudan host erişimi (Zasian SFU container DNS: aun-e2ee-service:50021)
-#   5433  — PostgreSQL (host erişimi, isteğe bağlı)
+#   5433  — PostgreSQL (isteğe bağlı: `--profile postgres`; yalnız 127.0.0.1, parola zorunlu)
 #
 # Zasian SFU (Docker içi) erişim yöntemleri:
 #   A) Container DNS: http://aun-auth-service:50011  ← ÖNERİLEN
@@ -64,15 +64,19 @@ networks:
 services:
 
   # ─── PostgreSQL — JWT ledger ve refresh token kalıcı depolama ────────────
+  # Bu yığındaki hiçbir servis PostgreSQL kullanmıyor (ledger SQLite). Servis bu yüzden
+  # yalnız `--profile postgres` ile başlar, varsayılan parola taşımaz (POSTGRES_PASSWORD
+  # zorunlu) ve host portu yalnız loopback'e bağlanır (POSTGRES_BIND ile değiştirilebilir).
   postgres:
     image: postgres:16-alpine
     container_name: aun-postgres
+    profiles: ["postgres"]
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-aunsorm}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-aunsorm_secret}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
       POSTGRES_DB: ${POSTGRES_DB:-aunsorm_auth}
     ports:
-      - "${POSTGRES_PORT:-5433}:5432"
+      - "${POSTGRES_BIND:-127.0.0.1}:${POSTGRES_PORT:-5433}:5432"
     volumes:
       - aunsorm-pg-data:/var/lib/postgresql/data
     networks:

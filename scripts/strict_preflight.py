@@ -211,7 +211,7 @@ def check(env: dict[str, str]) -> int:
         report.emit(
             "WARN",
             "AUNSORM_TAKEMDM_CLIENT_SECRET",
-            "tanımsız; takemdm-auth public kalır ve admin rolü basabilir",
+            "tanımsız; takemdm-auth client_credentials kullanamaz (TakeMDM servis girişi başarısız olur)",
         )
     if not get("AUNSORM_ANTARYON_CLIENT_SECRET"):
         report.emit("INFO", "AUNSORM_ANTARYON_CLIENT_SECRET", "tanımsız; antaryon istemcisi kaydedilmez")

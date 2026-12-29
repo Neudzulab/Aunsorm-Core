@@ -157,11 +157,17 @@ impl MfaDirectory {
         self.entries.contains_key(subject)
     }
 
-    pub fn verify(&self, subject: &str, code: &str, at: SystemTime) -> Result<bool, ServerError> {
+    /// Kod geçerliyse eşleşen TOTP zaman adımını döndürür.
+    fn matching_counter(
+        &self,
+        subject: &str,
+        code: &str,
+        at: SystemTime,
+    ) -> Result<Option<u64>, ServerError> {
         let Some(secret) = self.entries.get(subject) else {
-            return Ok(false);
+            return Ok(None);
         };
-        verify_totp_code(secret, code, at)
+        matching_totp_counter(secret, code, at)
     }
 
     #[cfg(test)]
@@ -170,13 +176,73 @@ impl MfaDirectory {
     }
 }
 
-fn verify_totp_code(secret: &MfaSecret, code: &str, at: SystemTime) -> Result<bool, ServerError> {
+/// Bir özne için kilit öncesi kabul edilen ardışık başarısız MFA denemesi sayısı.
+const MFA_MAX_FAILURES: u32 = 5;
+/// İlk kilit süresi (saniye); ardışık her kilitte iki katına çıkar.
+const MFA_LOCKOUT_BASE_SECS: u64 = 60;
+/// Kilit süresinin üst sınırı (saniye).
+const MFA_LOCKOUT_MAX_SECS: u64 = 3_600;
+
+/// Bir MFA doğrulama denemesinin sonucu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MfaOutcome {
+    /// Kod geçerli ve bu özne için ilk kez kullanılıyor.
+    Accepted,
+    /// Kod yanlış ya da daha önce kullanılmış.
+    Rejected,
+    /// Çok sayıda başarısız deneme nedeniyle özne geçici olarak kilitli.
+    Locked,
+}
+
+/// Özne başına MFA deneme durumu. Altı haneli bir kod, deneme sınırı olmadan
+/// dakikalar içinde tahmin edilebilir; kabul edilen kod da penceresi boyunca
+/// yeniden kullanılabilirdi.
+#[derive(Debug, Default)]
+struct MfaAttempts {
+    failures: u32,
+    lockouts: u32,
+    locked_until: Option<SystemTime>,
+    last_counter: Option<u64>,
+}
+
+impl MfaAttempts {
+    fn is_locked(&self, at: SystemTime) -> bool {
+        self.locked_until.is_some_and(|until| at < until)
+    }
+
+    fn record_failure(&mut self, at: SystemTime) {
+        self.failures += 1;
+        if self.failures < MFA_MAX_FAILURES {
+            return;
+        }
+        self.failures = 0;
+        let doubling = 1_u64 << self.lockouts.min(16);
+        self.lockouts = self.lockouts.saturating_add(1);
+        let seconds = MFA_LOCKOUT_BASE_SECS
+            .saturating_mul(doubling)
+            .min(MFA_LOCKOUT_MAX_SECS);
+        self.locked_until = at.checked_add(Duration::from_secs(seconds));
+    }
+
+    fn record_success(&mut self, counter: u64) {
+        self.failures = 0;
+        self.lockouts = 0;
+        self.locked_until = None;
+        self.last_counter = Some(counter);
+    }
+}
+
+fn matching_totp_counter(
+    secret: &MfaSecret,
+    code: &str,
+    at: SystemTime,
+) -> Result<Option<u64>, ServerError> {
     if code.len() != secret.digits as usize || !code.chars().all(|ch| ch.is_ascii_digit()) {
-        return Ok(false);
+        return Ok(None);
     }
     let expected = match code.parse::<u32>() {
         Ok(value) => value,
-        Err(_) => return Ok(false),
+        Err(_) => return Ok(None),
     };
     let counter = at
         .duration_since(UNIX_EPOCH)
@@ -193,10 +259,10 @@ fn verify_totp_code(secret: &MfaSecret, code: &str, at: SystemTime) -> Result<bo
         };
         let value = generate_totp(secret, candidate_counter)?;
         if value == expected {
-            return Ok(true);
+            return Ok(Some(candidate_counter));
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 fn generate_totp(secret: &MfaSecret, counter: u64) -> Result<u32, ServerError> {
@@ -329,6 +395,10 @@ pub struct AuthRequest {
     pub expires_at: SystemTime,
 }
 
+/// Aynı anda bekleyebilecek yetkilendirme isteği sayısı. `/oauth/begin-auth`
+/// kimlik doğrulaması istemediği için sınırsız büyüme belleği tüketirdi.
+const MAX_PENDING_AUTH_REQUESTS: usize = 10_000;
+
 #[derive(Debug, Default)]
 struct AuthStore {
     entries: Mutex<HashMap<String, AuthRequest>>,
@@ -341,12 +411,17 @@ impl AuthStore {
         }
     }
 
-    async fn insert(&self, request: AuthRequest) -> String {
+    /// Kaydı ekler; bekleyen istek sınırı doluysa `None` döner.
+    async fn insert(&self, request: AuthRequest) -> Option<String> {
         let mut guard = self.entries.lock().await;
         Self::purge_locked(&mut guard, SystemTime::now());
+        if guard.len() >= MAX_PENDING_AUTH_REQUESTS {
+            return None;
+        }
         let id = generate_id();
         guard.insert(id.clone(), request);
-        id
+        drop(guard);
+        Some(id)
     }
 
     async fn take(&self, id: &str) -> Option<AuthRequest> {
@@ -522,7 +597,15 @@ pub(crate) fn service_client_secret(env_value: Option<String>, strict: bool) -> 
     match env_value.map(|value| value.trim().to_owned()) {
         Some(value) if !value.is_empty() => Some(value),
         _ if strict => None,
-        _ => Some(DEV_SERVICE_CLIENT_SECRET.to_owned()),
+        _ => {
+            // Bu gizi bilen herkes servis tokenı alıp korunan uçları çağırabilir.
+            tracing::warn!(
+                "AUNSORM_SERVICE_CLIENT_SECRET tanımsız: kaynak kodunda yer alan geliştirme \
+                 gizi kullanılıyor. Ağa açık kurulumlarda bu değişkeni ve AUNSORM_STRICT=1 \
+                 ayarını tanımlayın"
+            );
+            Some(DEV_SERVICE_CLIENT_SECRET.to_owned())
+        }
     }
 }
 
@@ -712,8 +795,9 @@ fn default_oauth_clients(strict: bool) -> HashMap<String, OAuthClient> {
         "introspect".to_string(),
         "admin".to_string(),
     ];
-    // AUNSORM_TAKEMDM_CLIENT_SECRET tanımlıysa istemci gizli anahtarlıdır (client_credentials
-    // gizli anahtar ister). Tanımsızsa geriye dönük uyumluluk için public kalır.
+    // AUNSORM_TAKEMDM_CLIENT_SECRET tanımlıysa istemci gizli anahtarlıdır ve
+    // client_credentials kullanabilir. Tanımsızsa public kalır: yalnız PKCE'li
+    // authorization_code akışı çalışır, client_credentials reddedilir.
     let takemdm_client = match std::env::var("AUNSORM_TAKEMDM_CLIENT_SECRET")
         .ok()
         .map(|value| value.trim().to_owned())
@@ -726,12 +810,18 @@ fn default_oauth_clients(strict: bool) -> HashMap<String, OAuthClient> {
             takemdm_roles,
             &secret,
         ),
-        None => OAuthClient::new(
-            takemdm_redirects,
-            takemdm_scopes,
-            DEFAULT_SERVICE_ROLE,
-            takemdm_roles,
-        ),
+        None => {
+            tracing::warn!(
+                client_id = %takemdm_client_id,
+                "AUNSORM_TAKEMDM_CLIENT_SECRET tanımsız: istemci client_credentials kullanamaz"
+            );
+            OAuthClient::new(
+                takemdm_redirects,
+                takemdm_scopes,
+                DEFAULT_SERVICE_ROLE,
+                takemdm_roles,
+            )
+        }
     };
     clients.insert(takemdm_client_id, takemdm_client);
     clients
@@ -821,6 +911,12 @@ fn default_mfa_directory(strict: bool) -> Result<MfaDirectory, ServerError> {
             "Strict kipte AUNSORM_MFA_SECRETS yapılandırması zorunludur".to_string(),
         ));
     }
+    // Bu sırrı bilen herkes varsayılan yönetici öznesi için geçerli kod üretebilir.
+    tracing::warn!(
+        subject = DEFAULT_ADMIN_SUBJECT,
+        "AUNSORM_MFA_SECRETS tanımsız: kaynak kodunda yer alan geliştirme TOTP sırrı \
+         kullanılıyor. Ağa açık kurulumlarda bu değişkeni ve AUNSORM_STRICT=1 ayarını tanımlayın"
+    );
     let mut entries = HashMap::new();
     let default_secret = BASE64_STANDARD
         .decode(DEFAULT_ADMIN_MFA_SECRET_B64.as_bytes())
@@ -1253,6 +1349,16 @@ pub struct RefreshTokenStore {
     inner: RefreshTokenStoreInner,
 }
 
+/// İptal edilen token kimliklerinin en az tutulma süresi; token ömrü daha uzunsa o kullanılır.
+const REVOKED_TOKEN_MIN_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
+/// İptal listesinin kaç eklemede bir süresi dolmuş kayıtlardan arındırılacağı.
+const REVOKED_TOKEN_PURGE_INTERVAL: usize = 256;
+
+/// Bellek içi depoda süresi dolmuş refresh token kayıtlarının kaç eklemede bir
+/// süpürüleceği. Kayıtlar yalnız kullanıldıklarında siliniyordu; hiç kullanılmayan
+/// tokenlar süresiz birikiyordu.
+const REFRESH_TOKEN_PURGE_INTERVAL: usize = 1_024;
+
 enum RefreshTokenStoreInner {
     Memory {
         entries: Mutex<HashMap<String, RefreshTokenRecord>>,
@@ -1308,10 +1414,16 @@ impl RefreshTokenStore {
             RefreshTokenStoreInner::Memory { entries } => {
                 let mut guard = entries.lock().await;
                 guard.insert(hash, record);
+                if guard.len() % REFRESH_TOKEN_PURGE_INTERVAL == 0 {
+                    let now = SystemTime::now();
+                    guard.retain(|_, stored| stored.expires_at > now);
+                }
+                drop(guard);
                 Ok(())
             }
             RefreshTokenStoreInner::Sqlite { conn } => {
                 let conn = Arc::clone(conn);
+                let purge_before = unix_seconds(SystemTime::now())?;
                 tokio::task::spawn_blocking(move || -> Result<(), ServerError> {
                     let issued_at = unix_seconds(record.issued_at)?;
                     let expires_at = unix_seconds(record.expires_at)?;
@@ -1324,6 +1436,10 @@ impl RefreshTokenStore {
                         ServerError::Configuration("SQLite lock poisoned".to_string())
                     })?;
                     let mfa_flag: i64 = i64::from(record.mfa_verified);
+                    conn_guard.execute(
+                        "DELETE FROM refresh_tokens WHERE expires_at <= ?1",
+                        [purge_before],
+                    )?;
                     conn_guard.execute(
                         "INSERT OR REPLACE INTO refresh_tokens(
                             token_hash, client_id, subject, role, scope, mfa_verified, issued_at, expires_at, session_ttl
@@ -1465,7 +1581,7 @@ impl RefreshTokenStore {
                     })?;
 
                     let mut stmt = conn_guard.prepare(
-                        "SELECT client_id, subject, role, scope, mfa_verified, issued_at, expires_at, session_ttl\
+                        "SELECT client_id, subject, role, scope, mfa_verified, issued_at, expires_at, session_ttl \
                          FROM refresh_tokens WHERE token_hash = ?1 LIMIT 1",
                     )?;
                     let mut rows = stmt.query([&hash])?;
@@ -1756,6 +1872,12 @@ pub struct ServerState {
     oauth_clients: Arc<HashMap<String, OAuthClient>>,
     role_directory: RoleDirectory,
     mfa_directory: MfaDirectory,
+    mfa_attempts: StdMutex<HashMap<String, MfaAttempts>>,
+    /// İptal edilen access token kimlikleri ve kaydın tutulacağı son an.
+    ///
+    /// Servis doğrulaması durumsuzdur (token başka bir örnekte üretilmiş olabilir) ve
+    /// token defterine bakamaz; iptal edilmiş bir servis tokenı bu liste ile reddedilir.
+    revoked_access_tokens: StdMutex<HashMap<String, SystemTime>>,
     auth_store: AuthStore,
     ledger: TokenLedger,
     refresh_tokens: RefreshTokenStore,
@@ -1854,7 +1976,11 @@ impl ServerState {
             LedgerBackend::Memory => Arc::new(InMemoryJtiStore::default()),
             LedgerBackend::Sqlite(path) => Arc::new(SqliteJtiStore::open(path)?),
         };
-        let verifier = JwtVerifier::new(verification_keys).with_store(store);
+        // Every token this service issues carries `exp`; one without it would
+        // never expire and its replay record could never be purged.
+        let verifier = JwtVerifier::new(verification_keys)
+            .with_store(store)
+            .with_required_expiration();
         let verifier = if require_jwt_kid {
             verifier.with_required_key_id()
         } else {
@@ -1905,6 +2031,8 @@ impl ServerState {
             oauth_clients,
             role_directory,
             mfa_directory,
+            mfa_attempts: StdMutex::new(HashMap::new()),
+            revoked_access_tokens: StdMutex::new(HashMap::new()),
             auth_store: AuthStore::new(),
             ledger,
             refresh_tokens,
@@ -2040,7 +2168,7 @@ impl ServerState {
     }
 
     pub(crate) fn stateless_verifier(&self) -> Result<JwtVerifier, aunsorm_jwt::JwtError> {
-        let verifier = JwtVerifier::from_jwks(&self.jwks)?;
+        let verifier = JwtVerifier::from_jwks(&self.jwks)?.with_required_expiration();
         Ok(if self.require_jwt_kid {
             verifier.with_required_key_id()
         } else {
@@ -2066,13 +2194,42 @@ impl ServerState {
         self.mfa_directory.is_enrolled(subject)
     }
 
+    /// Öznenin MFA kodunu doğrular.
+    ///
+    /// Art arda başarısız denemeler özneyi geçici olarak kilitler ve kabul edilen
+    /// bir kod aynı özne için ikinci kez kullanılamaz.
+    ///
+    /// # Errors
+    ///
+    /// TOTP hesaplanamazsa veya deneme durumu kilidi zehirlenmişse `ServerError` döner.
     pub fn verify_mfa_code(
         &self,
         subject: &str,
         code: &str,
         at: SystemTime,
-    ) -> Result<bool, ServerError> {
-        self.mfa_directory.verify(subject, code, at)
+    ) -> Result<MfaOutcome, ServerError> {
+        if !self.mfa_directory.is_enrolled(subject) {
+            return Ok(MfaOutcome::Rejected);
+        }
+        let mut attempts = self
+            .mfa_attempts
+            .lock()
+            .map_err(|_| ServerError::Configuration("MFA attempt lock poisoned".to_string()))?;
+        let entry = attempts.entry(subject.to_owned()).or_default();
+        if entry.is_locked(at) {
+            return Ok(MfaOutcome::Locked);
+        }
+        let matched = self.mfa_directory.matching_counter(subject, code, at)?;
+        match matched {
+            Some(counter) if entry.last_counter.is_none_or(|last| counter > last) => {
+                entry.record_success(counter);
+                Ok(MfaOutcome::Accepted)
+            }
+            _ => {
+                entry.record_failure(at);
+                Ok(MfaOutcome::Rejected)
+            }
+        }
     }
 
     pub async fn issue_refresh_token(
@@ -2095,12 +2252,38 @@ impl ServerState {
         self.refresh_tokens.revoke(token).await
     }
 
+    /// İptal edilen token kimliğini, tokenın süresi dolana kadar ret listesinde tutar.
+    fn remember_revoked_access_token(&self, jti: &str, now: SystemTime) -> Result<(), ServerError> {
+        let keep_until = now + self.token_ttl.max(REVOKED_TOKEN_MIN_RETENTION);
+        let mut revoked = self
+            .revoked_access_tokens
+            .lock()
+            .map_err(|_| ServerError::Configuration("revoked token lock poisoned".to_string()))?;
+        revoked.insert(jti.to_owned(), keep_until);
+        if revoked.len() % REVOKED_TOKEN_PURGE_INTERVAL == 0 {
+            revoked.retain(|_, until| *until > now);
+        }
+        drop(revoked);
+        Ok(())
+    }
+
+    /// Token kimliği bu örnekte iptal edilmişse `true` döner.
+    ///
+    /// Kilit zehirlenmişse token iptal edilmiş sayılır (fail-closed).
+    #[must_use]
+    pub fn is_access_token_revoked(&self, jti: &str, now: SystemTime) -> bool {
+        self.revoked_access_tokens.lock().map_or(true, |revoked| {
+            revoked.get(jti).is_some_and(|until| *until > now)
+        })
+    }
+
     pub async fn revoke_access_token(
         &self,
         jti: &str,
         client_context: Option<ClientContext>,
     ) -> Result<bool, ServerError> {
         let revoked = self.ledger.revoke(jti).await?;
+        self.remember_revoked_access_token(jti, SystemTime::now())?;
 
         // Trigger webhook if configured
         if revoked {
@@ -2460,7 +2643,7 @@ impl ServerState {
         session_ttl: Duration,
         refresh_ttl: Duration,
         code_challenge: String,
-    ) -> String {
+    ) -> Option<String> {
         let now = SystemTime::now();
         let request = AuthRequest {
             subject,
@@ -2775,6 +2958,166 @@ mod tests {
                 .expect("count at next cutoff"),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn expired_refresh_tokens_are_purged_from_both_backends() {
+        use super::{
+            LedgerBackend, RefreshTokenRecord, RefreshTokenStore, RefreshTokenStoreInner,
+            REFRESH_TOKEN_PURGE_INTERVAL,
+        };
+        use std::time::{Duration, SystemTime};
+
+        async fn stored(store: &RefreshTokenStore) -> usize {
+            match &store.inner {
+                RefreshTokenStoreInner::Memory { entries } => entries.lock().await.len(),
+                RefreshTokenStoreInner::Sqlite { conn } => {
+                    let count: i64 = conn
+                        .lock()
+                        .expect("sqlite lock")
+                        .query_row("SELECT COUNT(*) FROM refresh_tokens", [], |row| row.get(0))
+                        .expect("count refresh tokens");
+                    usize::try_from(count).expect("count")
+                }
+            }
+        }
+
+        let now = SystemTime::now();
+        let record = |expires_at: SystemTime| RefreshTokenRecord {
+            client_id: "demo-client".to_owned(),
+            subject: Some("alice".to_owned()),
+            role: "user".to_owned(),
+            scope: None,
+            issued_at: now - Duration::from_secs(7_200),
+            expires_at,
+            session_ttl: Duration::from_secs(300),
+            mfa_verified: false,
+        };
+        let expired = now - Duration::from_secs(60);
+        let live = now + Duration::from_secs(3_600);
+
+        let memory = RefreshTokenStore::new(LedgerBackend::Memory).expect("memory store");
+        memory.insert("live", record(live)).await.expect("insert");
+        for index in 1..REFRESH_TOKEN_PURGE_INTERVAL - 1 {
+            memory
+                .insert(&format!("expired-{index}"), record(expired))
+                .await
+                .expect("insert");
+        }
+        assert_eq!(stored(&memory).await, REFRESH_TOKEN_PURGE_INTERVAL - 1);
+        memory.insert("newest", record(live)).await.expect("insert");
+        assert_eq!(stored(&memory).await, 2);
+        assert!(memory
+            .consume("live", now)
+            .await
+            .expect("consume")
+            .is_some());
+
+        let directory = tempfile::tempdir().expect("temporary refresh token directory");
+        let backend = LedgerBackend::Sqlite(directory.path().join("refresh.sqlite"));
+        let sqlite = RefreshTokenStore::new(backend).expect("sqlite store");
+        sqlite.insert("live", record(live)).await.expect("insert");
+        for index in 0..8 {
+            sqlite
+                .insert(&format!("expired-{index}"), record(expired))
+                .await
+                .expect("insert");
+        }
+        // Her ekleme, kendisinden önceki süresi dolmuş kayıtları siler.
+        assert_eq!(stored(&sqlite).await, 2);
+        sqlite.insert("newest", record(live)).await.expect("insert");
+        assert_eq!(stored(&sqlite).await, 2);
+        assert!(sqlite
+            .consume("live", now)
+            .await
+            .expect("consume")
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn sqlite_refresh_token_revocation_returns_and_removes_the_record() {
+        use super::{LedgerBackend, RefreshTokenRecord, RefreshTokenStore};
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let directory = tempfile::tempdir().expect("temporary refresh token directory");
+        let backend = LedgerBackend::Sqlite(directory.path().join("refresh.sqlite"));
+        let store = RefreshTokenStore::new(backend).expect("open refresh token store");
+        let issued_at = UNIX_EPOCH + Duration::from_secs(1_000);
+        store
+            .insert(
+                "refresh-token",
+                RefreshTokenRecord {
+                    client_id: "demo-client".to_owned(),
+                    subject: Some("alice".to_owned()),
+                    role: "user".to_owned(),
+                    scope: Some("read".to_owned()),
+                    issued_at,
+                    expires_at: issued_at + Duration::from_secs(600),
+                    session_ttl: Duration::from_secs(300),
+                    mfa_verified: true,
+                },
+            )
+            .await
+            .expect("insert refresh token");
+
+        let revoked = store
+            .revoke_with_record("refresh-token")
+            .await
+            .expect("revocation query")
+            .expect("stored record");
+        assert_eq!(revoked.client_id, "demo-client");
+        assert_eq!(revoked.subject.as_deref(), Some("alice"));
+        assert_eq!(revoked.role, "user");
+        assert_eq!(revoked.scope.as_deref(), Some("read"));
+        assert_eq!(revoked.issued_at, issued_at);
+        assert_eq!(revoked.expires_at, issued_at + Duration::from_secs(600));
+        assert_eq!(revoked.session_ttl, Duration::from_secs(300));
+        assert!(revoked.mfa_verified);
+        assert!(store
+            .revoke_with_record("refresh-token")
+            .await
+            .expect("second revocation query")
+            .is_none());
+    }
+
+    #[test]
+    fn mfa_attempts_lock_after_repeated_failures_and_back_off() {
+        use super::{MfaAttempts, MFA_LOCKOUT_BASE_SECS, MFA_LOCKOUT_MAX_SECS, MFA_MAX_FAILURES};
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let start = UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let mut attempts = MfaAttempts::default();
+        for _ in 1..MFA_MAX_FAILURES {
+            attempts.record_failure(start);
+            assert!(!attempts.is_locked(start));
+        }
+        attempts.record_failure(start);
+        assert!(attempts.is_locked(start));
+        let first = Duration::from_secs(MFA_LOCKOUT_BASE_SECS);
+        assert!(attempts.is_locked(start + first - Duration::from_secs(1)));
+        assert!(!attempts.is_locked(start + first));
+
+        // Each further lockout doubles until the cap.
+        let mut at = start + first;
+        let mut expected = MFA_LOCKOUT_BASE_SECS;
+        for _ in 0..12 {
+            expected = (expected * 2).min(MFA_LOCKOUT_MAX_SECS);
+            for _ in 0..MFA_MAX_FAILURES {
+                attempts.record_failure(at);
+            }
+            assert!(attempts.is_locked(at + Duration::from_secs(expected - 1)));
+            assert!(!attempts.is_locked(at + Duration::from_secs(expected)));
+            at += Duration::from_secs(expected);
+        }
+        assert_eq!(expected, MFA_LOCKOUT_MAX_SECS);
+
+        attempts.record_success(42);
+        assert!(!attempts.is_locked(at));
+        assert_eq!(attempts.last_counter, Some(42));
+        for _ in 0..MFA_MAX_FAILURES {
+            attempts.record_failure(at);
+        }
+        assert!(!attempts.is_locked(at + first));
     }
 
     use super::{default_oauth_clients, AuditProof, AuditProofValidationError, ServerState};
