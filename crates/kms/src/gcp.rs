@@ -52,8 +52,12 @@ impl GcpCache {
         }
         if let (Some(known), Some(received)) = (self.kid.as_deref(), kid) {
             if known != received {
+                // The kid is an identifier, not a secret. Naming both values tells the
+                // operator whether the key changed or only its `kid` has to be configured.
                 return Err(KmsError::Crypto(format!(
-                    "gcp backend returned an unexpected kid for {resource}"
+                    "gcp backend returned an unexpected kid for {resource}: \
+                     expected {known:?}, received {received:?}; if the endpoint's value \
+                     is the intended identifier, set `kid` for this key"
                 )));
             }
         }
