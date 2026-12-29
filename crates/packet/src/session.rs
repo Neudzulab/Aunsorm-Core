@@ -24,7 +24,7 @@ use hkdf::Hkdf;
 #[cfg(feature = "aes-siv")]
 use sha2::Sha256;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionMetadata {
     pub version: String,
     pub profile: HeaderProfile,
@@ -35,6 +35,23 @@ pub struct SessionMetadata {
     pub salts: HeaderSalts,
     pub kem: HeaderKem,
     pub algorithm: AeadAlgorithm,
+}
+
+/// The secret coordinate is reported only as present or absent.
+impl std::fmt::Debug for SessionMetadata {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionMetadata")
+            .field("version", &self.version)
+            .field("profile", &self.profile)
+            .field("calib_id", &self.calib_id)
+            .field("coord_digest", &self.coord_digest)
+            .field("coord_id", &self.coord_id)
+            .field("coord", &self.coord.map(|_| "[redacted]"))
+            .field("salts", &self.salts)
+            .field("kem", &self.kem)
+            .field("algorithm", &self.algorithm)
+            .finish()
+    }
 }
 
 impl SessionMetadata {

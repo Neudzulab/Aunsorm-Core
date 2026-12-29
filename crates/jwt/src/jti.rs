@@ -26,16 +26,34 @@ pub trait JtiStore: Send + Sync {
     fn purge_expired(&self, now: SystemTime) -> Result<usize>;
 }
 
-/// Bellek içi JTI store.
+/// Entries below this count are never swept on insert.
+const MIN_SWEEP_LEN: usize = 1024;
+
 #[derive(Debug, Default)]
-pub struct InMemoryJtiStore {
-    inner: Mutex<HashMap<String, Option<SystemTime>>>,
+struct InMemoryJtiState {
+    entries: HashMap<String, Option<SystemTime>>,
+    /// Number of entries that survived the previous sweep.
+    retained: usize,
 }
 
-impl InMemoryJtiStore {
-    fn cleanup_locked(map: &mut HashMap<String, Option<SystemTime>>, now: SystemTime) {
-        map.retain(|_, expires| expires.is_none_or(|exp| exp > now));
+impl InMemoryJtiState {
+    fn sweep(&mut self, now: SystemTime) -> usize {
+        let before = self.entries.len();
+        self.entries
+            .retain(|_, expires| expires.is_none_or(|exp| exp > now));
+        self.retained = self.entries.len();
+        before - self.retained
     }
+}
+
+/// Bellek içi JTI store.
+///
+/// Expired identifiers are dropped in amortized constant time: a full sweep
+/// runs only after the table has doubled since the previous one, so a single
+/// verification never scans every live identifier while holding the lock.
+#[derive(Debug, Default)]
+pub struct InMemoryJtiStore {
+    inner: Mutex<InMemoryJtiState>,
 }
 
 impl JtiStore for InMemoryJtiStore {
@@ -46,25 +64,28 @@ impl JtiStore for InMemoryJtiStore {
                 .inner
                 .lock()
                 .map_err(|_| JwtError::JtiStore("lock poisoned"))?;
-            Self::cleanup_locked(&mut guard, now);
-            if guard.contains_key(jti) {
+            // An unexpired record is a replay; an expired one may be reused.
+            if guard
+                .entries
+                .get(jti)
+                .is_some_and(|expires| expires.is_none_or(|exp| exp > now))
+            {
                 return Ok(false);
             }
-            guard.insert(jti.to_owned(), expires_at);
+            guard.entries.insert(jti.to_owned(), expires_at);
+            if guard.entries.len() >= MIN_SWEEP_LEN.max(guard.retained.saturating_mul(2)) {
+                guard.sweep(now);
+            }
         }
         Ok(true)
     }
 
     fn purge_expired(&self, now: SystemTime) -> Result<usize> {
-        let removed = {
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|_| JwtError::JtiStore("lock poisoned"))?;
-            let before = guard.len();
-            Self::cleanup_locked(&mut guard, now);
-            before - guard.len()
-        };
+        let removed = self
+            .inner
+            .lock()
+            .map_err(|_| JwtError::JtiStore("lock poisoned"))?
+            .sweep(now);
         Ok(removed)
     }
 }

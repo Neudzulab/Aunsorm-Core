@@ -20,13 +20,11 @@ pub struct Ed25519KeyPair {
 
 impl Clone for Ed25519KeyPair {
     fn clone(&self) -> Self {
-        let secret = self.signing.to_bytes();
-        let signing = SigningKey::from_bytes(&secret);
-        let verifying = signing.verifying_key();
+        // Cloning the key itself avoids a plain, unerased copy of the seed.
         Self {
             kid: self.kid.clone(),
-            signing,
-            verifying,
+            signing: self.signing.clone(),
+            verifying: self.verifying,
         }
     }
 }
@@ -171,6 +169,10 @@ impl Ed25519PublicKey {
         buf.copy_from_slice(&decoded);
         let verifying = VerifyingKey::from_bytes(&buf)
             .map_err(|_| JwtError::InvalidClaim("x", "invalid key"))?;
+        // A small-order point verifies forged signatures for any message.
+        if verifying.is_weak() {
+            return Err(JwtError::InvalidClaim("x", "weak key"));
+        }
         Ok(Self {
             kid: value.kid.clone(),
             verifying,

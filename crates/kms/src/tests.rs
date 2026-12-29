@@ -1098,6 +1098,52 @@ fn dedicated_seed_purpose_survives_local_store_roundtrip() {
 }
 
 #[test]
+fn local_store_rejects_public_key_not_derived_from_seed() {
+    let load = |entry: serde_json::Value| {
+        let metadata = BackupMetadata::new(OffsetDateTime::UNIX_EPOCH, vec!["signing".into()], 2);
+        let doc = serde_json::json!({"version": 2, "keys": [entry]});
+        let key = [9_u8; 32];
+        let backup =
+            EncryptedBackup::seal(&serde_json::to_vec(&doc).unwrap(), &key, metadata).unwrap();
+        LocalBackend::from_encrypted_bytes(&backup.to_bytes().unwrap(), &key)
+    };
+    let own = SigningKey::from_bytes(&[7; 32]).verifying_key();
+    let foreign = SigningKey::from_bytes(&[8; 32]).verifying_key();
+    let entry = |public: &VerifyingKey| {
+        serde_json::json!({
+            "id": "signing",
+            "purpose": "ed25519-sign",
+            "material": STANDARD.encode([7_u8; 32]),
+            "public_key": STANDARD.encode(public.to_bytes()),
+        })
+    };
+    assert!(load(entry(&own)).is_ok());
+    assert!(matches!(
+        load(entry(&foreign)),
+        Err(crate::KmsError::Config(message))
+            if message == "public key for signing does not match its signing seed"
+    ));
+
+    let historical = |public: &VerifyingKey| {
+        let mut value = entry(&own);
+        value["metadata"] = serde_json::json!({
+            "previous_versions": [{
+                "kid": "previous",
+                "public_key": STANDARD.encode(public.to_bytes()),
+                "seed": STANDARD.encode([8_u8; 32]),
+            }]
+        });
+        value
+    };
+    assert!(load(historical(&foreign)).is_ok());
+    assert!(matches!(
+        load(historical(&own)),
+        Err(crate::KmsError::Config(message))
+            if message == "historical public key for signing does not match its signing seed"
+    ));
+}
+
+#[test]
 fn local_store_enforces_dedicated_seed_material_uniqueness() {
     let seed_id = "abcdef0123456789abcdef0123456789";
     let other_seed_id = "00112233445566778899aabbccddeeff";

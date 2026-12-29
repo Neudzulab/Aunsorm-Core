@@ -7,7 +7,8 @@ use aunsorm_core::{
     calib_from_text,
     kdf::{KdfPreset, KdfProfile},
     salts::Salts,
-    SessionRatchet,
+    DuplexRatchet,
+    SessionRole,
 };
 use aunsorm_packet::{
     decrypt_one_shot,
@@ -69,9 +70,13 @@ impl DatagramTransport for LoopEndpoint {
 }
 
 /// WebTransport veya WebRTC DataChannel için uçtan uca şifreleme adaptörü.
+///
+/// Her uç, gönderme ve alma için ayrı zincir kullanır. Tek bir ratchet'in iki
+/// yönde de kullanılması aynı anahtar ve nonce çiftinin iki farklı mesajda
+/// tekrar etmesine yol açar.
 struct RealtimeAdapter<T: DatagramTransport> {
     identity: AdapterIdentity,
-    ratchet: SessionRatchet,
+    ratchet: DuplexRatchet,
     metadata: SessionMetadata,
     aad: Vec<u8>,
     transport: T,
@@ -93,7 +98,7 @@ impl fmt::Display for AdapterIdentity {
 impl<T: DatagramTransport> RealtimeAdapter<T> {
     fn new(
         identity: AdapterIdentity,
-        ratchet: SessionRatchet,
+        ratchet: DuplexRatchet,
         metadata: SessionMetadata,
         aad: &[u8],
         transport: T,
@@ -110,7 +115,7 @@ impl<T: DatagramTransport> RealtimeAdapter<T> {
 
     fn send(&mut self, plaintext: &[u8]) -> Result<SessionStepOutcome, PacketError> {
         let (packet, outcome) = encrypt_session(SessionEncryptParams {
-            ratchet: &mut self.ratchet,
+            ratchet: self.ratchet.sender(),
             metadata: &self.metadata,
             plaintext,
             aad: &self.aad,
@@ -127,7 +132,7 @@ impl<T: DatagramTransport> RealtimeAdapter<T> {
         let wire = String::from_utf8(raw)
             .map_err(|_| PacketError::Invalid("transport payload must be utf8"))?;
         let (ok, outcome) = decrypt_session(SessionDecryptParams {
-            ratchet: &mut self.ratchet,
+            ratchet: self.ratchet.receiver(),
             metadata: &self.metadata,
             store: &mut self.store,
             aad: &self.aad,
@@ -137,7 +142,10 @@ impl<T: DatagramTransport> RealtimeAdapter<T> {
     }
 }
 
-fn bootstrap_session(profile: KdfProfile) -> Result<(SessionMetadata, SessionRatchet), Box<dyn Error>> {
+/// Oturum meta verisini ve iki ucun paylaştığı kök anahtar ile oturum kimliğini üretir.
+fn bootstrap_session(
+    profile: KdfProfile,
+) -> Result<(SessionMetadata, [u8; 32], [u8; 16]), Box<dyn Error>> {
     const PASSWORD: &str = "correct horse battery staple";
     const CALIB_TEXT: &str = "Neudzulab | Prod | 2025-08";
     let (calibration, _) = calib_from_text(b"adapter-org", CALIB_TEXT)?;
@@ -157,7 +165,8 @@ fn bootstrap_session(profile: KdfProfile) -> Result<(SessionMetadata, SessionRat
         aad: b"bootstrap aad",
         profile,
         algorithm: AeadAlgorithm::AesGcm,
-        strict: true,
+        // Tek seferlik paketlerde strict kip, anahtara bağlı bir KEM gerektirir.
+        strict: false,
         kem: None,
     })?;
 
@@ -169,15 +178,16 @@ fn bootstrap_session(profile: KdfProfile) -> Result<(SessionMetadata, SessionRat
         salts: &salts,
         profile,
         aad: b"bootstrap aad",
-        strict: true,
+        strict: false,
         packet: &bootstrap_b64,
     })?;
 
     let metadata = bootstrap_ok.metadata;
+    // Gerçek bir dağıtımda kök anahtar bir anahtar anlaşmasından gelir ve
+    // oturum kimliği her oturum için rastgele seçilir.
     let root_key = [0x42_u8; 32];
     let session_id = [0xAA_u8; 16];
-    let ratchet = SessionRatchet::new(root_key, session_id, true);
-    Ok((metadata, ratchet))
+    Ok((metadata, root_key, session_id))
 }
 
 fn run_demo(
@@ -186,7 +196,7 @@ fn run_demo(
     server_aad: &[u8],
 ) -> Result<(), Box<dyn Error>> {
     let profile = KdfProfile::preset(KdfPreset::Medium);
-    let (metadata, ratchet_seed) = bootstrap_session(profile)?;
+    let (metadata, root_key, session_id) = bootstrap_session(profile)?;
     let (client_transport, server_transport) = LoopEndpoint::pair();
 
     let mut client = RealtimeAdapter::new(
@@ -194,7 +204,7 @@ fn run_demo(
             protocol,
             role: "client",
         },
-        SessionRatchet::from_state(ratchet_seed.export_state()),
+        DuplexRatchet::new(root_key, session_id, false, SessionRole::Initiator)?,
         metadata.clone(),
         client_aad,
         client_transport,
@@ -205,7 +215,7 @@ fn run_demo(
             protocol,
             role: "server",
         },
-        ratchet_seed,
+        DuplexRatchet::new(root_key, session_id, false, SessionRole::Responder)?,
         metadata,
         server_aad,
         server_transport,

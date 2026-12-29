@@ -24,7 +24,7 @@ thiserror = { workspace = true }
 url = { workspace = true, features = ["serde"] }
 idna = { workspace = true }
 percent-encoding = { workspace = true }
-ed25519-dalek = { version = "~2.1", default-features = false, features = ["std", "pkcs8"] }
+ed25519-dalek = { version = "~2.1", default-features = false, features = ["std", "pkcs8", "zeroize"] }
 signature = { version = "2", default-features = false, features = ["std"] }
 zeroize = { workspace = true }
 time = { version = "0.3", features = ["formatting", "macros", "serde", "parsing"] }
