@@ -31,7 +31,7 @@ pub enum BackendKind {
 }
 
 #[cfg(feature = "kms-gcp")]
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct GcpBackendConfig {
     pub base_url: String,
     #[serde(default)]
@@ -42,6 +42,23 @@ pub struct GcpBackendConfig {
     pub retry_backoff_ms: u64,
     #[serde(default)]
     pub keys: Vec<GcpKeyConfig>,
+}
+
+/// `access_token` is reported only as present or absent.
+#[cfg(feature = "kms-gcp")]
+impl std::fmt::Debug for GcpBackendConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GcpBackendConfig")
+            .field("base_url", &self.base_url)
+            .field(
+                "access_token",
+                &self.access_token.as_ref().map(|_| "[redacted]"),
+            )
+            .field("max_retries", &self.max_retries)
+            .field("retry_backoff_ms", &self.retry_backoff_ms)
+            .field("keys", &self.keys)
+            .finish()
+    }
 }
 
 #[cfg(feature = "kms-gcp")]
@@ -68,7 +85,7 @@ pub struct GcpKeyConfig {
 }
 
 #[cfg(feature = "kms-azure")]
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct AzureBackendConfig {
     pub base_url: String,
     #[serde(default)]
@@ -79,6 +96,23 @@ pub struct AzureBackendConfig {
     pub retry_backoff_ms: u64,
     #[serde(default)]
     pub keys: Vec<AzureKeyConfig>,
+}
+
+/// `access_token` is reported only as present or absent.
+#[cfg(feature = "kms-azure")]
+impl std::fmt::Debug for AzureBackendConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AzureBackendConfig")
+            .field("base_url", &self.base_url)
+            .field(
+                "access_token",
+                &self.access_token.as_ref().map(|_| "[redacted]"),
+            )
+            .field("max_retries", &self.max_retries)
+            .field("retry_backoff_ms", &self.retry_backoff_ms)
+            .field("keys", &self.keys)
+            .finish()
+    }
 }
 
 #[cfg(feature = "kms-azure")]
@@ -93,7 +127,7 @@ impl AzureBackendConfig {
 }
 
 #[cfg(feature = "kms-azure")]
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct AzureKeyConfig {
     pub key_id: String,
     #[serde(default)]
@@ -108,6 +142,25 @@ pub struct AzureKeyConfig {
     pub kid: Option<String>,
     #[serde(default)]
     pub local_private_key: Option<String>,
+}
+
+/// `local_private_key` is reported only as present or absent.
+#[cfg(feature = "kms-azure")]
+impl std::fmt::Debug for AzureKeyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AzureKeyConfig")
+            .field("key_id", &self.key_id)
+            .field("resource", &self.resource)
+            .field("key_name", &self.key_name)
+            .field("key_version", &self.key_version)
+            .field("public_key", &self.public_key)
+            .field("kid", &self.kid)
+            .field(
+                "local_private_key",
+                &self.local_private_key.as_ref().map(|_| "[redacted]"),
+            )
+            .finish()
+    }
 }
 
 #[cfg(feature = "kms-pkcs11")]
@@ -382,10 +435,20 @@ impl KmsConfig {
 }
 
 /// Yerel JSON store yapılandırması.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LocalStoreConfig {
     path: PathBuf,
     encryption_key: Zeroizing<[u8; 32]>,
+}
+
+/// `encryption_key` is never printed.
+impl std::fmt::Debug for LocalStoreConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalStoreConfig")
+            .field("path", &self.path)
+            .field("encryption_key", &"[redacted]")
+            .finish()
+    }
 }
 
 impl LocalStoreConfig {
@@ -518,5 +581,49 @@ mod tests {
         assert_eq!(parse_bool(Some(" 1 ")), None);
         assert_eq!(parse_bool(Some("maybe")), None);
         assert_eq!(parse_bool(None), None);
+    }
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::*;
+
+    #[test]
+    fn debug_output_hides_the_local_store_key() {
+        let config =
+            KmsConfig::local_only_with_key("/tmp/store.json", &[0xAB; 32]).expect("config");
+        let text = format!("{config:?}");
+        assert!(text.contains("[redacted]"), "{text}");
+        assert!(!text.contains("171"), "{text}");
+    }
+
+    #[cfg(feature = "kms-gcp")]
+    #[test]
+    fn debug_output_hides_the_gcp_access_token() {
+        let config: GcpBackendConfig =
+            serde_json::from_str(r#"{"base_url":"https://kms.test","access_token":"tok-secret"}"#)
+                .expect("config");
+        let text = format!("{config:?}");
+        assert!(
+            text.contains("https://kms.test") && text.contains("[redacted]"),
+            "{text}"
+        );
+        assert!(!text.contains("tok-secret"), "{text}");
+    }
+
+    #[cfg(feature = "kms-azure")]
+    #[test]
+    fn debug_output_hides_the_azure_token_and_private_key() {
+        let config: AzureBackendConfig = serde_json::from_str(
+            r#"{"base_url":"https://vault.test","access_token":"tok-secret",
+                "keys":[{"key_id":"k1","local_private_key":"priv-secret"}]}"#,
+        )
+        .expect("config");
+        let text = format!("{config:?}");
+        assert!(text.contains("k1"), "{text}");
+        assert!(
+            !text.contains("tok-secret") && !text.contains("priv-secret"),
+            "{text}"
+        );
     }
 }

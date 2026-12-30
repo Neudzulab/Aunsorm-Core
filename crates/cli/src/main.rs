@@ -2462,10 +2462,16 @@ fn emit_text(value: &str, out: Option<&Path>) -> CliResult<()> {
     Ok(())
 }
 
+/// The raw coordinate is key material, so the file is owner-only.
 fn write_coord_raw(path: Option<&Path>, coord: &[u8; 32]) -> CliResult<()> {
-    if let Some(path) = path {
-        write_bytes(path, coord)?;
+    let Some(path) = path else {
+        return Ok(());
+    };
+    if is_stream_path(path) {
+        return write_bytes(path, coord);
     }
+    ensure_parent_dir(path)?;
+    write_secret_file(path, coord)?;
     Ok(())
 }
 
@@ -4424,12 +4430,13 @@ fn load_metadata_file(path: &Path) -> CliResult<SessionMetadata> {
     Ok(file.metadata)
 }
 
+/// The session metadata carries the raw coordinate, so the file is owner-only.
 fn write_metadata_file(path: &Path, metadata: &SessionMetadata) -> CliResult<()> {
     ensure_metadata_ready(metadata)?;
     let payload = MetadataFile {
         metadata: metadata.clone(),
     };
-    write_json_pretty(path, &payload)?;
+    write_secret_json_pretty(path, &payload)?;
     Ok(())
 }
 
@@ -6099,6 +6106,17 @@ mod tests {
         write_coord_raw(Some(tmp.path()), &coord).expect("write");
         let raw = fs::read(tmp.path()).expect("raw");
         assert_eq!(raw, coord);
+        #[cfg(unix)]
+        assert_eq!(unix_mode(tmp.path()), 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_coord_raw_creates_an_owner_only_file() {
+        let dir = tempdir().expect("dir");
+        let path = dir.path().join("nested").join("coord.bin");
+        write_coord_raw(Some(&path), &[0xAA_u8; 32]).expect("write");
+        assert_eq!(unix_mode(&path), 0o600);
     }
 
     #[test]
@@ -6411,6 +6429,8 @@ intermediates:
         };
         let file = NamedTempFile::new().expect("tmp");
         write_metadata_file(file.path(), &metadata).expect("write");
+        #[cfg(unix)]
+        assert_eq!(unix_mode(file.path()), 0o600);
         let loaded = load_metadata_file(file.path()).expect("load");
         assert_eq!(loaded, metadata);
     }

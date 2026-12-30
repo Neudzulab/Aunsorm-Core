@@ -164,11 +164,6 @@ struct StrictMode {
     clock: bool,
 }
 
-/// `AUNSORM_STRICT_CLOCK` değerini çözer; tanımsız ya da tanınmıyorsa strict kipi izler.
-/// `AUNSORM_STRICT` değerini yorumlar.
-///
-/// Tanınmayan bir değer sessizce "kapalı" sayılmaz: yanlış yazılmış bir bayrağın
-/// üretimi geliştirme varsayılanlarıyla çalıştırmaması için yapılandırma hatasıdır.
 /// Strict kipte, açıkça verilmiş ama tanınmayan `SERVICE_MODE` yapılandırma hatasıdır.
 ///
 /// Tanınmayan ad varsayılan yönlendiriciye düşer ve servisi bütün uç noktalarıyla açar;
@@ -187,6 +182,10 @@ fn validate_service_mode(strict: bool, raw: Option<&str>) -> Result<(), ServerEr
     )))
 }
 
+/// `AUNSORM_STRICT` değerini yorumlar.
+///
+/// Tanınmayan bir değer sessizce "kapalı" sayılmaz: yanlış yazılmış bir bayrağın
+/// üretimi geliştirme varsayılanlarıyla çalıştırmaması için yapılandırma hatasıdır.
 fn strict_from_env(raw: Option<String>) -> Result<bool, ServerError> {
     let Some(raw) = raw else {
         return Ok(false);
@@ -201,6 +200,7 @@ fn strict_from_env(raw: Option<String>) -> Result<bool, ServerError> {
     }
 }
 
+/// `AUNSORM_STRICT_CLOCK` değerini çözer; tanımsız ya da tanınmıyorsa strict kipi izler.
 fn strict_clock_from_env(strict: bool, raw: Option<String>) -> bool {
     match raw
         .as_deref()

@@ -52,7 +52,8 @@ provide a storage implementation (for example in frameworks where session
 storage is unavailable) the helper now accepts an optional `expectedState`
 override when calling `handleCallback`. This allows clients to compare the
 state value received from the authorization server against the state returned by
-`beginAuthorization` without giving up on CSRF protection.
+`beginAuthorization` without giving up on CSRF protection. With neither a stored
+state nor an override there is nothing to compare, and `handleCallback` throws.
 
 When both a storage adapter and an explicit override are supplied the helper
 verifies that the values match to prevent confusing state mismatches.
