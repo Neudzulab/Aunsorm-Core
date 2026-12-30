@@ -32,8 +32,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use signature::Verifier;
 use time::{Duration, OffsetDateTime};
-use tokio::sync::Mutex;
-use tracing::info;
+use tokio::sync::{Mutex, Semaphore};
+use tracing::{info, warn};
 use url::{ParseError, Url};
 use x509_parser::certificate::X509Certificate;
 use x509_parser::certification_request::X509CertificationRequest;
@@ -42,14 +42,22 @@ use x509_parser::prelude::FromDer;
 
 use aunsorm_acme::{
     AccountContact, AccountService, AcmeDirectory, AcmeDirectoryMeta, AcmeJws, ChallengeState,
-    DirectoryService, Dns01Publication, Dns01StateMachine, Dns01ValidationError, Http01Publication,
-    Http01StateMachine, Http01ValidationError, IdentifierKind, ManagedCertificate, NonceService,
-    OrderIdentifier, OrderIdentifierError, OrderService, ReplayNonce,
+    DirectoryService, Dns01Publication, Dns01StateMachine, Dns01ValidationError,
+    Http01KeyAuthorization, Http01Publication, Http01StateMachine, Http01ValidationError,
+    IdentifierKind, ManagedCertificate, NonceService, OrderIdentifier, OrderIdentifierError,
+    OrderService, ReplayNonce,
 };
 
 use thiserror::Error;
 
+use crate::acme_http01::{self, Http01FetchError};
 use crate::error::ServerError;
+
+/// Bir order'ın taşıyabileceği identifier sayısı; her biri ayrı bir doğrulama ister.
+const MAX_ORDER_IDENTIFIERS: usize = 100;
+
+/// Aynı anda yürüyebilecek HTTP-01 doğrulaması sayısı.
+const MAX_CONCURRENT_VALIDATIONS: usize = 64;
 
 const ORDER_EXPIRATION: Duration = Duration::hours(8);
 
@@ -72,6 +80,12 @@ pub struct AcmeService {
     next_account: AtomicU64,
     next_order: AtomicU64,
     validations: Mutex<ValidationStore>,
+    validation_slots: Semaphore,
+    #[cfg_attr(test, allow(dead_code))]
+    allow_private_targets: bool,
+    /// Testlerde ağ yerine geçer: URL → sunulan gövde.
+    #[cfg(test)]
+    http01_pages: std::sync::Mutex<HashMap<String, String>>,
 }
 
 impl fmt::Debug for AcmeService {
@@ -155,6 +169,10 @@ impl AcmeService {
             next_account: AtomicU64::new(0),
             next_order: AtomicU64::new(0),
             validations: Mutex::new(ValidationStore::default()),
+            validation_slots: Semaphore::new(MAX_CONCURRENT_VALIDATIONS),
+            allow_private_targets: acme_http01::private_targets_allowed(),
+            #[cfg(test)]
+            http01_pages: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -442,6 +460,15 @@ impl AcmeService {
         }
 
         let identifiers = convert_identifiers(&identifier_payloads)?;
+        if identifiers
+            .iter()
+            .any(|identifier| identifier.value().starts_with("*."))
+        {
+            // Joker adın sahipliği yalnız dns-01 ile kanıtlanabilir (RFC 8555 §7.1.3).
+            return Err(AcmeProblem::rejected_identifier(
+                "Joker alan adları desteklenmiyor; yalnız http-01 doğrulaması yapılır",
+            ));
+        }
         let now = OffsetDateTime::now_utc();
         effective_validity(now, not_before, not_after)?;
         let expires = now + ORDER_EXPIRATION;
@@ -465,16 +492,23 @@ impl AcmeService {
             .to_string();
 
         let mut authorizations = Vec::with_capacity(identifiers.len());
-        for (index, _) in identifiers.iter().enumerate() {
-            let url = self
+        for index in 0..identifiers.len() {
+            let id = authorization_id(&order_id, index);
+            let urls = self
                 .endpoints
-                .authorization_url(&order_id, index)
-                .map_err(|err| {
-                    AcmeProblem::server_internal(format!(
-                        "Authorization URL'i oluşturulamadı: {err}"
-                    ))
-                })?;
-            authorizations.push(url.to_string());
+                .authorization_url(&id)
+                .and_then(|url| Ok((url, self.endpoints.challenge_url(&id)?)));
+            let (url, challenge_url) = urls.map_err(|err| {
+                AcmeProblem::server_internal(format!("Authorization URL'i oluşturulamadı: {err}"))
+            })?;
+            authorizations.push(AcmeAuthorization {
+                url: url.to_string(),
+                challenge_url: challenge_url.to_string(),
+                token: random_challenge_token(),
+                status: AuthorizationStatus::Pending,
+                validated: None,
+                error: None,
+            });
         }
 
         let order = AcmeOrder {
@@ -625,10 +659,10 @@ impl AcmeService {
             })?;
         let csr_identifiers = collect_csr_identifiers(&csr)?;
 
-        let (response, not_before, not_after, identifiers) = {
-            let mut orders = self.orders.lock().await;
+        let (not_before, not_after, identifiers) = {
+            let orders = self.orders.lock().await;
             let order = orders
-                .get_mut(order_id)
+                .get(order_id)
                 .ok_or_else(|| AcmeProblem::unauthorized("Order bulunamadı"))?;
             if order.account_id != kid {
                 return Err(AcmeProblem::unauthorized(
@@ -638,20 +672,13 @@ impl AcmeService {
             if OffsetDateTime::now_utc() > order.expires {
                 return Err(AcmeProblem::malformed("Order süresi doldu"));
             }
-            ensure_identifiers_covered(&csr_identifiers, &order.identifiers)?;
-
-            if matches!(order.status, OrderStatus::Valid) {
-                if order.certificate.is_none() {
-                    order.certificate = Some(certificate_url.clone());
-                }
-            } else {
-                order.status = OrderStatus::Valid;
-                order.certificate = Some(certificate_url.clone());
+            if !matches!(order.status, OrderStatus::Ready | OrderStatus::Valid) {
+                return Err(AcmeProblem::order_not_validated(
+                    "Order'daki alan adlarının tümü doğrulanmadan sertifika verilmez",
+                ));
             }
-            let not_before = order.not_before;
-            let not_after = order.not_after;
-            let response = order.to_response();
-            (response, not_before, not_after, order.identifiers.clone())
+            ensure_identifiers_covered(&csr_identifiers, &order.identifiers)?;
+            (order.not_before, order.not_after, order.identifiers.clone())
         };
 
         self.issue_certificate_if_needed(
@@ -663,10 +690,170 @@ impl AcmeService {
         )
         .await?;
 
+        // Order ancak sertifika gerçekten üretildikten sonra `valid` olur.
+        let mut orders = self.orders.lock().await;
+        let order = orders
+            .get_mut(order_id)
+            .ok_or_else(|| AcmeProblem::unauthorized("Order bulunamadı"))?;
+        order.status = OrderStatus::Valid;
+        order.certificate = Some(certificate_url);
+        let response = order.to_response();
+        drop(orders);
+
         Ok(FinalizeOrderOutcome {
             response,
             location: order_url,
         })
+    }
+
+    /// `kid` ile imzalanmış bir isteği doğrular; hesabın kid'ini ve thumbprint'ini döndürür.
+    async fn authenticate_account_request(
+        &self,
+        jws: &AcmeJws,
+        expected_url: &str,
+    ) -> Result<(String, String), AcmeProblem> {
+        let header = parse_protected_header(&jws.protected)?;
+        if header.url != expected_url {
+            return Err(AcmeProblem::malformed(
+                "protected header içindeki url istenen kaynağı göstermeli",
+            ));
+        }
+        if header.jwk.is_some() {
+            return Err(AcmeProblem::malformed(
+                "istek JWK taşıyamaz; mevcut hesabın kid'i kullanılmalıdır",
+            ));
+        }
+        let kid = header
+            .kid
+            .ok_or_else(|| AcmeProblem::malformed("istek kid alanı içermeli"))?;
+        self.consume_nonce(&header.nonce).await?;
+
+        let accounts = self.accounts.lock().await;
+        let account = accounts
+            .get_by_kid(&kid)
+            .ok_or_else(|| AcmeProblem::unauthorized("Hesap bulunamadı"))?;
+        let key = account.key.clone();
+        let thumbprint = account.thumbprint.clone();
+        drop(accounts);
+        verify_signature(&key, jws)?;
+        Ok((kid, thumbprint))
+    }
+
+    /// Bir authorization kaynağını döndürür (RFC 8555 §7.5, POST-as-GET).
+    pub async fn handle_authorization_lookup(
+        &self,
+        authorization_id: &str,
+        jws: AcmeJws,
+    ) -> Result<AuthorizationResponse, AcmeProblem> {
+        let url = self
+            .endpoints
+            .authorization_url(authorization_id)
+            .map_err(|_| AcmeProblem::malformed("Authorization kimliği geçersiz"))?;
+        let (kid, _) = self
+            .authenticate_account_request(&jws, url.as_str())
+            .await?;
+        ensure_post_as_get_payload(&jws.payload)?;
+        let orders = self.orders.lock().await;
+        let (order, index) = find_authorization(&orders, authorization_id, &kid)?;
+        Ok(order.authorization_response(index))
+    }
+
+    /// Bir HTTP-01 challenge'ını doğrular (RFC 8555 §7.5.1 ve §8.3).
+    ///
+    /// Doğrulama istek içinde yürür ve sonucu kesindir: başarısız olan authorization
+    /// ile order'ı `invalid` olur, istemci yeni bir order açar.
+    pub async fn handle_challenge(
+        &self,
+        authorization_id: &str,
+        jws: AcmeJws,
+    ) -> Result<ChallengeOutcome, AcmeProblem> {
+        let url = self
+            .endpoints
+            .challenge_url(authorization_id)
+            .map_err(|_| AcmeProblem::malformed("Challenge kimliği geçersiz"))?;
+        let (kid, thumbprint) = self
+            .authenticate_account_request(&jws, url.as_str())
+            .await?;
+        ensure_post_as_get_payload(&jws.payload)?;
+
+        let (identifier, token) = {
+            let orders = self.orders.lock().await;
+            let (order, index) = find_authorization(&orders, authorization_id, &kid)?;
+            let authorization = &order.authorizations[index];
+            if authorization.status != AuthorizationStatus::Pending {
+                return Ok(authorization.challenge_outcome());
+            }
+            if OffsetDateTime::now_utc() > order.expires {
+                return Err(AcmeProblem::malformed("Order süresi doldu"));
+            }
+            (
+                order.identifiers[index].clone(),
+                authorization.token.clone(),
+            )
+        };
+
+        let expected = Http01KeyAuthorization::new(&token, &thumbprint).map_err(|err| {
+            AcmeProblem::server_internal(format!("Challenge hazırlanamadı: {err}"))
+        })?;
+        let slot = self
+            .validation_slots
+            .try_acquire()
+            .map_err(|_| AcmeProblem::rate_limited("Şu anda çok fazla doğrulama yürüyor"))?;
+        let result = self
+            .fetch_http01_page(&identifier, expected.resource_path())
+            .await
+            .and_then(|body| {
+                expected
+                    .verify_body(&body)
+                    .map_err(|_| Http01FetchError::UnexpectedContent)
+            });
+        drop(slot);
+
+        let mut orders = self.orders.lock().await;
+        let (order_id, index) = split_authorization_id(authorization_id)
+            .ok_or_else(|| AcmeProblem::malformed("Challenge kimliği geçersiz"))?;
+        let order = orders
+            .get_mut(order_id)
+            .ok_or_else(|| AcmeProblem::unauthorized("Order bulunamadı"))?;
+        order.record_validation(index, result);
+        let outcome = order.authorizations[index].challenge_outcome();
+        drop(orders);
+        Ok(outcome)
+    }
+
+    #[cfg(not(test))]
+    async fn fetch_http01_page(
+        &self,
+        identifier: &OrderIdentifier,
+        resource_path: &str,
+    ) -> Result<String, Http01FetchError> {
+        let url = acme_http01::challenge_page_url(identifier, resource_path);
+        acme_http01::fetch(&url, self.allow_private_targets).await
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::unused_async)]
+    async fn fetch_http01_page(
+        &self,
+        identifier: &OrderIdentifier,
+        resource_path: &str,
+    ) -> Result<String, Http01FetchError> {
+        let url = acme_http01::challenge_page_url(identifier, resource_path);
+        self.http01_pages
+            .lock()
+            .expect("http01 pages")
+            .get(&url)
+            .cloned()
+            .ok_or(Http01FetchError::Unreachable)
+    }
+
+    /// Testlerde bir alan adının sunucusuna sayfa koyar.
+    #[cfg(test)]
+    pub(crate) fn serve_http01_page(&self, url: &str, body: &str) {
+        self.http01_pages
+            .lock()
+            .expect("http01 pages")
+            .insert(url.to_owned(), body.to_owned());
     }
 
     async fn issue_certificate_if_needed(
@@ -1051,6 +1238,7 @@ struct AcmeEndpoints {
     account_base: Url,
     order_base: Url,
     authz_base: Url,
+    challenge_base: Url,
     certificate_base: Url,
 }
 
@@ -1067,6 +1255,7 @@ impl AcmeEndpoints {
             account_base: base.join("acme/account/")?,
             order_base: base.join("acme/order/")?,
             authz_base: base.join("acme/authz/")?,
+            challenge_base: base.join("acme/challenge/")?,
             certificate_base: base.join("acme/cert/")?,
         })
     }
@@ -1087,8 +1276,12 @@ impl AcmeEndpoints {
         self.order_base.join(&format!("{id}/finalize"))
     }
 
-    fn authorization_url(&self, order_id: &str, index: usize) -> Result<Url, ParseError> {
-        self.authz_base.join(&format!("{order_id}-{index:02}"))
+    fn authorization_url(&self, id: &str) -> Result<Url, ParseError> {
+        self.authz_base.join(id)
+    }
+
+    fn challenge_url(&self, id: &str) -> Result<Url, ParseError> {
+        self.challenge_base.join(id)
     }
 
     fn certificate_url(&self, order_id: &str) -> Result<Url, ParseError> {
@@ -1202,12 +1395,129 @@ struct AcmeOrder {
     not_before: Option<OffsetDateTime>,
     not_after: Option<OffsetDateTime>,
     expires: OffsetDateTime,
-    authorizations: Vec<String>,
+    /// `identifiers` ile aynı sırada, her identifier için bir authorization.
+    authorizations: Vec<AcmeAuthorization>,
     finalize: String,
     certificate: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthorizationStatus {
+    Pending,
+    Valid,
+    Invalid,
+}
+
+impl AuthorizationStatus {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Valid => "valid",
+            Self::Invalid => "invalid",
+        }
+    }
+}
+
+#[derive(Debug)]
+struct AcmeAuthorization {
+    url: String,
+    challenge_url: String,
+    token: String,
+    status: AuthorizationStatus,
+    validated: Option<OffsetDateTime>,
+    error: Option<Http01FetchError>,
+}
+
+impl AcmeAuthorization {
+    fn challenge_response(&self) -> ChallengeResponse {
+        ChallengeResponse {
+            ty: "http-01",
+            url: self.challenge_url.clone(),
+            status: self.status.as_str(),
+            token: self.token.clone(),
+            validated: self.validated,
+            error: self
+                .error
+                .as_ref()
+                .map(|error| AcmeProblem::validation_failed(error).body()),
+        }
+    }
+
+    fn challenge_outcome(&self) -> ChallengeOutcome {
+        ChallengeOutcome {
+            response: self.challenge_response(),
+            authorization_url: self.url.clone(),
+        }
+    }
+}
+
+fn authorization_id(order_id: &str, index: usize) -> String {
+    format!("{order_id}-{index:02}")
+}
+
+fn split_authorization_id(id: &str) -> Option<(&str, usize)> {
+    let (order_id, index) = id.rsplit_once('-')?;
+    let index = index.parse().ok()?;
+    // Aynı kaynağın tek bir yazımı olsun ("-0", "-+0" gibi biçimler kabul edilmez).
+    (authorization_id(order_id, index) == id).then_some((order_id, index))
+}
+
+fn find_authorization<'a>(
+    orders: &'a HashMap<String, AcmeOrder>,
+    id: &str,
+    kid: &str,
+) -> Result<(&'a AcmeOrder, usize), AcmeProblem> {
+    split_authorization_id(id)
+        .and_then(|(order_id, index)| Some((orders.get(order_id)?, index)))
+        .filter(|(order, index)| order.account_id == kid && *index < order.authorizations.len())
+        .ok_or_else(|| AcmeProblem::unauthorized("Authorization bulunamadı"))
+}
+
+fn random_challenge_token() -> String {
+    let mut bytes = [0_u8; 32];
+    AunsormNativeRng::new().fill_bytes(&mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
 impl AcmeOrder {
+    /// Bir doğrulamanın sonucunu işler. Kesinleşmiş bir authorization değişmez.
+    fn record_validation(&mut self, index: usize, result: Result<(), Http01FetchError>) {
+        let authorization = &mut self.authorizations[index];
+        if authorization.status != AuthorizationStatus::Pending {
+            return;
+        }
+        match result {
+            Ok(()) => {
+                authorization.status = AuthorizationStatus::Valid;
+                authorization.validated = Some(OffsetDateTime::now_utc());
+            }
+            Err(error) => {
+                warn!(order_id = %self.id, index, %error, "ACME http-01 doğrulaması başarısız");
+                authorization.status = AuthorizationStatus::Invalid;
+                authorization.error = Some(error);
+                self.status = OrderStatus::Invalid;
+            }
+        }
+        if matches!(self.status, OrderStatus::Pending)
+            && self
+                .authorizations
+                .iter()
+                .all(|entry| entry.status == AuthorizationStatus::Valid)
+        {
+            self.status = OrderStatus::Ready;
+        }
+    }
+
+    fn authorization_response(&self, index: usize) -> AuthorizationResponse {
+        let authorization = &self.authorizations[index];
+        AuthorizationResponse {
+            identifier: OrderIdentifierBody::from_identifier(&self.identifiers[index]),
+            status: authorization.status.as_str(),
+            expires: self.expires,
+            challenges: vec![authorization.challenge_response()],
+        }
+    }
+
     fn to_response(&self) -> OrderResponse {
         OrderResponse {
             status: self.status.as_str(),
@@ -1216,7 +1526,11 @@ impl AcmeOrder {
                 .iter()
                 .map(OrderIdentifierBody::from_identifier)
                 .collect(),
-            authorizations: self.authorizations.clone(),
+            authorizations: self
+                .authorizations
+                .iter()
+                .map(|authorization| authorization.url.clone())
+                .collect(),
             finalize: self.finalize.clone(),
             expires: self.expires,
             not_before: self.not_before,
@@ -1298,15 +1612,22 @@ fn random_serial_number() -> SerialNumber {
 
 #[derive(Debug, Clone, Copy)]
 enum OrderStatus {
+    /// Doğrulanmamış identifier var.
     Pending,
+    /// Tüm identifier'lar doğrulandı; CSR bekleniyor.
+    Ready,
     Valid,
+    /// Bir doğrulama başarısız oldu.
+    Invalid,
 }
 
 impl OrderStatus {
     const fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
+            Self::Ready => "ready",
             Self::Valid => "valid",
+            Self::Invalid => "invalid",
         }
     }
 }
@@ -1395,6 +1716,37 @@ pub struct OrderLookupOutcome {
 pub struct FinalizeOrderOutcome {
     pub response: OrderResponse,
     pub location: String,
+}
+
+#[derive(Debug)]
+pub struct ChallengeOutcome {
+    pub response: ChallengeResponse,
+    pub authorization_url: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AuthorizationResponse {
+    identifier: OrderIdentifierBody,
+    status: &'static str,
+    #[serde(with = "time::serde::rfc3339")]
+    expires: OffsetDateTime,
+    challenges: Vec<ChallengeResponse>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ChallengeResponse {
+    #[serde(rename = "type")]
+    ty: &'static str,
+    url: String,
+    status: &'static str,
+    token: String,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    validated: Option<OffsetDateTime>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<ProblemBody>,
 }
 
 #[derive(Debug)]
@@ -1539,6 +1891,40 @@ impl AcmeProblem {
             "urn:ietf:params:acme:error:orderNotReady",
             detail,
         )
+    }
+
+    /// Doğrulaması tamamlanmamış order'ın finalize isteği (RFC 8555 §7.4).
+    fn order_not_validated(detail: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "urn:ietf:params:acme:error:orderNotReady",
+            detail,
+        )
+    }
+
+    fn rejected_identifier(detail: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "urn:ietf:params:acme:error:rejectedIdentifier",
+            detail,
+        )
+    }
+
+    fn rate_limited(detail: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "urn:ietf:params:acme:error:rateLimited",
+            detail,
+        )
+    }
+
+    fn validation_failed(error: &Http01FetchError) -> Self {
+        let problem_type = match error {
+            Http01FetchError::Refused(_) => "urn:ietf:params:acme:error:rejectedIdentifier",
+            Http01FetchError::Unreachable => "urn:ietf:params:acme:error:connection",
+            Http01FetchError::UnexpectedContent => "urn:ietf:params:acme:error:incorrectResponse",
+        };
+        Self::new(StatusCode::FORBIDDEN, problem_type, error.to_string())
     }
 
     fn already_revoked(detail: impl Into<String>) -> Self {
@@ -1731,6 +2117,11 @@ fn convert_identifiers(payload: &[IdentifierPayload]) -> Result<Vec<OrderIdentif
         return Err(AcmeProblem::malformed(
             "newOrder isteği en az bir identifier içermelidir",
         ));
+    }
+    if payload.len() > MAX_ORDER_IDENTIFIERS {
+        return Err(AcmeProblem::malformed(format!(
+            "newOrder isteği en fazla {MAX_ORDER_IDENTIFIERS} identifier içerebilir"
+        )));
     }
 
     payload

@@ -61,9 +61,8 @@ static QUIC_REPLAY_GRACE_TRACKER: Mutex<Option<GraceReplayTracker>> = Mutex::new
 
 /// `SERVICE_MODE` için tanınan adlar.
 ///
-/// `crypto-service`, `x509-service`, `kms-service`, `pqc-service`, `metrics-service` ve
-/// `cli-gateway` için ayrı bir yönlendirici yoktur; geriye dönük uyumluluk gereği tüm uç
-/// noktaları açarlar. Listede olmayan bir ad ise yazım hatasıdır.
+/// Her adın kendi yönlendiricisi vardır (`build_service_mode_router`) ve yalnız o servisin
+/// uç noktalarını açar. Listede olmayan bir ad yazım hatasıdır.
 pub(crate) const KNOWN_SERVICE_MODES: [&str; 15] = [
     "gateway",
     "auth-service",
@@ -1355,6 +1354,81 @@ async fn acme_finalize_order(
             let nonce = service.next_nonce().await;
             acme_problem_response(&problem, &nonce)
         }
+    }
+}
+
+/// ACME isteğinin JWS gövdesini okur; hata durumunda hazır yanıtı döndürür.
+async fn read_acme_jws(
+    service: &crate::acme::AcmeService,
+    request: Request<Body>,
+) -> Result<AcmeJws, Box<Response>> {
+    let (parts, body) = request.into_parts();
+    let problem = if is_jose_content_type(&parts.headers) {
+        match to_bytes(body, ACME_MAX_BODY_BYTES).await {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(jws) => return Ok(jws),
+                Err(err) => {
+                    AcmeProblem::malformed(format!("ACME JWS gövdesi ayrıştırılamadı: {err}"))
+                }
+            },
+            Err(err) => AcmeProblem::malformed(format!("İstek gövdesi okunamadı: {err}")),
+        }
+    } else {
+        AcmeProblem::malformed("Content-Type application/jose+json olarak ayarlanmalıdır")
+    };
+    Err(Box::new(acme_problem_response(
+        &problem,
+        &service.next_nonce().await,
+    )))
+}
+
+async fn acme_authorization(
+    Path(authorization_id): Path<String>,
+    State(state): State<Arc<ServerState>>,
+    request: Request<Body>,
+) -> Response {
+    let service = state.acme();
+    let jws = match read_acme_jws(service, request).await {
+        Ok(jws) => jws,
+        Err(response) => return *response,
+    };
+    let result = service
+        .handle_authorization_lookup(&authorization_id, jws)
+        .await;
+    let nonce = service.next_nonce().await;
+    match result {
+        Ok(authorization) => {
+            let mut response = Json(authorization).into_response();
+            apply_acme_headers(&mut response, &nonce);
+            response
+        }
+        Err(problem) => acme_problem_response(&problem, &nonce),
+    }
+}
+
+async fn acme_challenge(
+    Path(authorization_id): Path<String>,
+    State(state): State<Arc<ServerState>>,
+    request: Request<Body>,
+) -> Response {
+    let service = state.acme();
+    let jws = match read_acme_jws(service, request).await {
+        Ok(jws) => jws,
+        Err(response) => return *response,
+    };
+    let result = service.handle_challenge(&authorization_id, jws).await;
+    let nonce = service.next_nonce().await;
+    match result {
+        Ok(outcome) => {
+            let mut response = Json(outcome.response).into_response();
+            apply_acme_headers(&mut response, &nonce);
+            let up = format!("<{}>; rel=\"up\"", outcome.authorization_url);
+            if let Ok(value) = HeaderValue::from_str(&up) {
+                response.headers_mut().insert(header::LINK, value);
+            }
+            response
+        }
+        Err(problem) => acme_problem_response(&problem, &nonce),
     }
 }
 
@@ -5232,6 +5306,8 @@ fn build_service_mode_router(service_mode: Option<&str>) -> Router<Arc<ServerSta
                 .route("/acme/new-order", post(acme_new_order))
                 .route("/acme/order/:id", post(acme_order_status))
                 .route("/acme/order/:id/finalize", post(acme_finalize_order))
+                .route("/acme/authz/:id", post(acme_authorization))
+                .route("/acme/challenge/:id", post(acme_challenge))
                 .route("/acme/cert/:id", get(acme_get_certificate))
                 .route("/acme/revoke-cert", post(acme_revoke_certificate))
                 .route("/acme/validation/http-01", post(acme::publish_http01))
@@ -5292,6 +5368,37 @@ fn build_service_mode_router(service_mode: Option<&str>) -> Router<Arc<ServerSta
                 // HTTP/3 kapasite keşif endpoint'i (Zasian SFU QUIC bağlantısı için)
                 .route("/http3/capabilities", get(http3_capabilities));
         }
+        Some("crypto-service") => {
+            tracing::info!("🔑 Building CRYPTO SERVICE routes");
+            router = router
+                // Durumsuz kripto yardımcıları ve kalibrasyon
+                .route("/random/number", get(random_number))
+                .route("/calib/inspect", post(calib_inspect))
+                .route("/calib/verify", post(calib_verify))
+                .route("/security/generate-secret", post(security_generate_secret))
+                .route("/security/hmac-sign", post(security_hmac_sign))
+                .route("/security/hmac-verify", post(security_hmac_verify))
+                .route("/security/password-hash", post(security_password_hash))
+                .route("/security/password-verify", post(security_password_verify))
+                .route("/security/encrypt", post(security_encrypt))
+                .route("/security/decrypt", post(security_decrypt));
+        }
+        Some("pqc-service") => {
+            tracing::info!("🧮 Building PQC SERVICE routes");
+            router = router.route("/pqc/capabilities", get(pqc_capabilities));
+        }
+        Some("cli-gateway") => {
+            tracing::info!("⌨️ Building CLI GATEWAY routes");
+            router = router.route("/cli/jwt/verify", post(verify_jwt_token));
+        }
+        Some(mode @ ("x509-service" | "kms-service" | "metrics-service")) => {
+            // Bu servislerin henüz HTTP API'si yok; `/health`, `/metrics` ve JWKS her
+            // serviste ortak yönlendiriciden gelir.
+            tracing::info!(
+                service_mode = mode,
+                "🩺 Building health and metrics routes only"
+            );
+        }
         _ => {
             if let Some(unknown) = service_mode.filter(|mode| !KNOWN_SERVICE_MODES.contains(mode)) {
                 // Strict kipte bu durum açılışta yapılandırma hatasıdır (bkz. ServerConfig).
@@ -5304,7 +5411,7 @@ fn build_service_mode_router(service_mode: Option<&str>) -> Router<Arc<ServerSta
                 "🔧 Building DEFAULT routes for service_mode: {:?}",
                 service_mode
             );
-            // Default: expose all endpoints (backwards compatibility)
+            // No service mode: one process serves every endpoint.
             router = router
                 // Random number endpoint
                 .route("/random/number", get(random_number))
@@ -5319,6 +5426,8 @@ fn build_service_mode_router(service_mode: Option<&str>) -> Router<Arc<ServerSta
                 .route("/acme/new-order", post(acme_new_order))
                 .route("/acme/order/:id", post(acme_order_status))
                 .route("/acme/order/:id/finalize", post(acme_finalize_order))
+                .route("/acme/authz/:id", post(acme_authorization))
+                .route("/acme/challenge/:id", post(acme_challenge))
                 .route("/acme/cert/:id", get(acme_get_certificate))
                 .route("/acme/revoke-cert", post(acme_revoke_certificate))
                 .route("/acme/validation/http-01", post(acme::publish_http01))
