@@ -38,6 +38,15 @@ for existing changes and attributions.
   omitted when empty.
 
 ### Security
+- **Breaking for ACME clients** — `aunsorm-server`: orders now follow RFC 8555
+  through authorizations. `POST /acme/authz/:id` and `POST /acme/challenge/:id`
+  serve one `http-01` challenge per identifier, an order becomes `ready` when
+  all of them are valid, and `finalize` answers `orderNotReady` until then. The
+  challenge page is read from port 80 of public addresses only, with redirects
+  checked again at each step; set `AUNSORM_ACME_ALLOW_PRIVATE_TARGETS=true` to
+  issue for names on a private network. A failed challenge ends its order.
+  Wildcard names need `dns-01`, which is not offered, and are refused; an order
+  holds at most 100 identifiers.
 - `aunsorm-kms`: a local store entry whose `public_key` (active or retained
   version) is not the key derived from its seed is now a configuration error.
   It was accepted before and the stated key was published in place of the one
