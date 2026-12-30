@@ -94,6 +94,15 @@ for existing changes and attributions.
   Request bodies are capped at 64 KiB and outstanding nonces at 16 384.
   Identifier ownership is still not validated: do not trust this CA outside a
   closed deployment.
+- **Breaking for ACME clients** — `aunsorm-server`: orders now follow RFC 8555
+  through authorizations. `POST /acme/authz/:id` and `POST /acme/challenge/:id`
+  serve one `http-01` challenge per identifier, an order becomes `ready` when
+  all of them are valid, and `finalize` answers `orderNotReady` until then. The
+  challenge page is read from port 80 of public addresses only, with redirects
+  checked again at each step; set `AUNSORM_ACME_ALLOW_PRIVATE_TARGETS=true` to
+  issue for names on a private network. A failed challenge ends its order.
+  Wildcard names need `dns-01`, which is not offered, and are refused; an order
+  holds at most 100 identifiers.
 - `aunsorm-server`: concurrent appends to the SQLite transparency log could
   compute the same index, which failed one of them. The read and the insert
   now share one transaction.

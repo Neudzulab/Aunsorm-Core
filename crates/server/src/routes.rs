@@ -1357,6 +1357,81 @@ async fn acme_finalize_order(
     }
 }
 
+/// ACME isteğinin JWS gövdesini okur; hata durumunda hazır yanıtı döndürür.
+async fn read_acme_jws(
+    service: &crate::acme::AcmeService,
+    request: Request<Body>,
+) -> Result<AcmeJws, Box<Response>> {
+    let (parts, body) = request.into_parts();
+    let problem = if is_jose_content_type(&parts.headers) {
+        match to_bytes(body, ACME_MAX_BODY_BYTES).await {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(jws) => return Ok(jws),
+                Err(err) => {
+                    AcmeProblem::malformed(format!("ACME JWS gövdesi ayrıştırılamadı: {err}"))
+                }
+            },
+            Err(err) => AcmeProblem::malformed(format!("İstek gövdesi okunamadı: {err}")),
+        }
+    } else {
+        AcmeProblem::malformed("Content-Type application/jose+json olarak ayarlanmalıdır")
+    };
+    Err(Box::new(acme_problem_response(
+        &problem,
+        &service.next_nonce().await,
+    )))
+}
+
+async fn acme_authorization(
+    Path(authorization_id): Path<String>,
+    State(state): State<Arc<ServerState>>,
+    request: Request<Body>,
+) -> Response {
+    let service = state.acme();
+    let jws = match read_acme_jws(service, request).await {
+        Ok(jws) => jws,
+        Err(response) => return *response,
+    };
+    let result = service
+        .handle_authorization_lookup(&authorization_id, jws)
+        .await;
+    let nonce = service.next_nonce().await;
+    match result {
+        Ok(authorization) => {
+            let mut response = Json(authorization).into_response();
+            apply_acme_headers(&mut response, &nonce);
+            response
+        }
+        Err(problem) => acme_problem_response(&problem, &nonce),
+    }
+}
+
+async fn acme_challenge(
+    Path(authorization_id): Path<String>,
+    State(state): State<Arc<ServerState>>,
+    request: Request<Body>,
+) -> Response {
+    let service = state.acme();
+    let jws = match read_acme_jws(service, request).await {
+        Ok(jws) => jws,
+        Err(response) => return *response,
+    };
+    let result = service.handle_challenge(&authorization_id, jws).await;
+    let nonce = service.next_nonce().await;
+    match result {
+        Ok(outcome) => {
+            let mut response = Json(outcome.response).into_response();
+            apply_acme_headers(&mut response, &nonce);
+            let up = format!("<{}>; rel=\"up\"", outcome.authorization_url);
+            if let Ok(value) = HeaderValue::from_str(&up) {
+                response.headers_mut().insert(header::LINK, value);
+            }
+            response
+        }
+        Err(problem) => acme_problem_response(&problem, &nonce),
+    }
+}
+
 async fn acme_get_certificate(
     Path(order_id): Path<String>,
     State(state): State<Arc<ServerState>>,
@@ -5231,6 +5306,8 @@ fn build_service_mode_router(service_mode: Option<&str>) -> Router<Arc<ServerSta
                 .route("/acme/new-order", post(acme_new_order))
                 .route("/acme/order/:id", post(acme_order_status))
                 .route("/acme/order/:id/finalize", post(acme_finalize_order))
+                .route("/acme/authz/:id", post(acme_authorization))
+                .route("/acme/challenge/:id", post(acme_challenge))
                 .route("/acme/cert/:id", get(acme_get_certificate))
                 .route("/acme/revoke-cert", post(acme_revoke_certificate))
                 .route("/acme/validation/http-01", post(acme::publish_http01))
@@ -5349,6 +5426,8 @@ fn build_service_mode_router(service_mode: Option<&str>) -> Router<Arc<ServerSta
                 .route("/acme/new-order", post(acme_new_order))
                 .route("/acme/order/:id", post(acme_order_status))
                 .route("/acme/order/:id/finalize", post(acme_finalize_order))
+                .route("/acme/authz/:id", post(acme_authorization))
+                .route("/acme/challenge/:id", post(acme_challenge))
                 .route("/acme/cert/:id", get(acme_get_certificate))
                 .route("/acme/revoke-cert", post(acme_revoke_certificate))
                 .route("/acme/validation/http-01", post(acme::publish_http01))
