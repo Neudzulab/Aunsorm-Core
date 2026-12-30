@@ -31,6 +31,17 @@ for existing changes and attributions.
   and remains a one-way chain with a single sender.
 - `aunsorm-jwt`: `JwtVerifier::with_required_expiration` rejects tokens that
   carry no `exp`. Verifiers that do not opt in behave as before.
+- `aunsorm-server`: ACME offers `dns-01` next to `http-01` and issues wildcard
+  names through `dns-01`. `GET /acme/crl` serves a signed revocation list and
+  issued certificates carry its address. CAA records (RFC 8659, with the
+  `accounturi` and `validationmethods` parameters) are checked before every
+  certificate; `AUNSORM_ACME_CAA_IDENTITY` names this CA and defaults to the
+  issuer host.
+- `aunsorm-server`: `AUNSORM_ACME_CA_DIR` keeps the ACME CA key, its certificate
+  and the record of issued certificates, so a restart keeps the same CA and an
+  account can still revoke what it was issued before. The bundled compose files
+  set it for `acme-service`. Without it the CA is temporary, and with
+  `AUNSORM_STRICT=1` the server then refuses new certificate orders.
 
 ### Changed
 - `aunsorm-jwt`: `JwtSigner::key_pair` returns `Option<&Ed25519KeyPair>`; `Jwk`
