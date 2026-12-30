@@ -4714,6 +4714,27 @@ async fn ml_dsa_key_is_recorded_in_the_transparency_log() {
 }
 
 #[tokio::test]
+async fn media_tokens_can_be_post_quantum_while_other_tokens_stay_ed25519() {
+    let key = aunsorm_jwt::MlDsa65KeyPair::from_seed("test-mldsa65", [9_u8; 32]);
+    let config = test_config(false, None, None)
+        .with_ml_dsa(key, false)
+        .expect("ml-dsa config")
+        .with_ml_dsa_media_tokens(true);
+    let state = Arc::new(ServerState::try_new(config).expect("state"));
+    let app = build_router(&state);
+
+    let token = issue_media_token(&app).await;
+    assert_eq!(token_header(&token)["alg"], "ML-DSA-65");
+    assert!(remote_verify(&app, &token).await.valid);
+
+    let mut claims = aunsorm_jwt::Claims::new();
+    claims.set_issued_now();
+    claims.set_expiration_from_now(Duration::from_secs(60));
+    let other = state.signer().sign(&mut claims).expect("other token");
+    assert_eq!(token_header(&other)["alg"], "EdDSA");
+}
+
+#[tokio::test]
 async fn ml_dsa_signing_issues_and_verifies_post_quantum_tokens() {
     let key = aunsorm_jwt::MlDsa65KeyPair::from_seed("test-mldsa65", [9_u8; 32]);
     let config = test_config(false, None, None)

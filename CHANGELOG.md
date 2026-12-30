@@ -25,6 +25,9 @@ for existing changes and attributions.
   requires the seed, which every Aunsorm service must share);
   `AUNSORM_JWT_MLDSA_KID` names it (default `<kid>-mldsa65`). Both keys are
   recorded in key transparency. Without these variables nothing changes.
+- `aunsorm-server`: `AUNSORM_MEDIA_TOKEN_SIGNING_ALG` chooses the algorithm of media
+  tokens apart from the other tokens. `ML-DSA-65` there needs the same seed; unset
+  follows `AUNSORM_JWT_SIGNING_ALG`.
 - `aunsorm-core`: `DuplexRatchet` and `SessionRole`. A duplex ratchet derives
   one chain per direction from the shared root, so two peers never seal the
   same message number under one key and nonce. `SessionRatchet` is unchanged

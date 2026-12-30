@@ -3259,7 +3259,7 @@ pub async fn generate_media_token(
     }
 
     let token = state
-        .signer()
+        .media_signer()
         .sign(&mut claims)
         .map_err(|err| ApiError::server_error(format!("Token imzalanamadı: {err}")))?;
     let issued_at = claims.issued_at.unwrap_or_else(SystemTime::now);
