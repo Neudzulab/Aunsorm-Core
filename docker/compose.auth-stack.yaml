@@ -13,7 +13,7 @@ services:
     env_file:
       - ../.env
     ports:
-      - "50011:50011"
+      - "${AUNSORM_PUBLISH_ADDR:-0.0.0.0}:50011:50011"
     volumes:
       - aunsorm-auth-data:/srv/data
     networks:
@@ -30,7 +30,7 @@ services:
     env_file:
       - ../.env
     ports:
-      - "50019:50019"
+      - "${AUNSORM_PUBLISH_ADDR:-0.0.0.0}:50019:50019"
     networks:
       - aunsorm-network
     restart: unless-stopped

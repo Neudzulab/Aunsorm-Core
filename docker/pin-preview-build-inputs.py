@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pin only the three established preview build images to their mirrored digests."""
+"""Point the three preview build images to the same digests on the mirror."""
 
 import argparse
 from pathlib import Path
@@ -9,12 +9,14 @@ INPUTS = (
     ("# syntax=docker/dockerfile:1",
      "# syntax=mirror.gcr.io/docker/dockerfile@sha256:"
      "572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183"),
-    ("FROM rustlang/rust:nightly AS builder",
-     "FROM mirror.gcr.io/rustlang/rust@sha256:"
-     "e628ae796cb326e96f511f810c418ca714d4f88731bcceb559a2f9d173b93733 AS builder"),
-    ("FROM debian:bookworm-slim AS runtime",
+    ("FROM rust:1.100.1-bookworm@sha256:"
+     "ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS builder",
+     "FROM mirror.gcr.io/library/rust@sha256:"
+     "ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS builder"),
+    ("FROM debian:bookworm-slim@sha256:"
+     "8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime",
      "FROM mirror.gcr.io/library/debian@sha256:"
-     "e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime"),
+     "8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime"),
 )
 
 
