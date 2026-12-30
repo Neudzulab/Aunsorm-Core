@@ -38,6 +38,13 @@ for existing changes and attributions.
   omitted when empty.
 
 ### Security
+- **Behaviour change** — `aunsorm-server`: every `SERVICE_MODE` now has its own
+  router. `crypto-service` serves the calibration, random-number and stateless
+  `/security` helpers, `pqc-service` serves `/pqc/capabilities`, `cli-gateway`
+  serves `/cli/jwt/verify`, and `x509-service`, `kms-service` and
+  `metrics-service` serve only `/health`, `/metrics` and the public keys. A
+  client that called another endpoint on one of these ports has to call the
+  service that owns it.
 - `aunsorm-kms`: a local store entry whose `public_key` (active or retained
   version) is not the key derived from its seed is now a configuration error.
   It was accepted before and the stated key was published in place of the one

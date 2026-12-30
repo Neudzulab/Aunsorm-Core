@@ -3588,6 +3588,86 @@ async fn test_acme_service_debug() {
     println!("✓ Nonce URL: {}", nonce_url);
 }
 
+/// One endpoint of every group, and the service modes that serve it.
+///
+/// Every known mode has to match this table exactly, so a new mode cannot fall through to the
+/// router that serves everything.
+#[tokio::test]
+async fn each_service_mode_serves_only_its_own_endpoints() {
+    const OWNERS: [(&str, &str, &[&str]); 19] = [
+        ("POST", "/oauth/begin-auth", &["auth-service"]),
+        ("POST", "/oauth/token", &["auth-service"]),
+        ("POST", "/oauth/revoke", &["auth-service"]),
+        ("GET", "/oauth/transparency", &["auth-service"]),
+        ("POST", "/sessions", &["gateway", "auth-service"]),
+        (
+            "POST",
+            "/security/generate-media-token",
+            &["gateway", "auth-service"],
+        ),
+        ("POST", "/security/jwt-verify", &["gateway", "auth-service"]),
+        (
+            "POST",
+            "/security/encrypt",
+            &["auth-service", "crypto-service"],
+        ),
+        (
+            "POST",
+            "/security/hmac-sign",
+            &["gateway", "auth-service", "crypto-service"],
+        ),
+        ("POST", "/cli/jwt/verify", &["auth-service", "cli-gateway"]),
+        ("GET", "/acme/directory", &["acme-service"]),
+        ("POST", "/acme/new-order", &["acme-service"]),
+        ("POST", "/mdm/register", &["mdm-service"]),
+        ("POST", "/blockchain/media/record", &["blockchain-service"]),
+        ("POST", "/id/generate", &["gateway", "id-service"]),
+        ("POST", "/sfu/context", &["sfu-service", "e2ee-service"]),
+        (
+            "GET",
+            "/random/number",
+            &["gateway", "rng-service", "crypto-service"],
+        ),
+        ("GET", "/pqc/capabilities", &["gateway", "pqc-service"]),
+        ("POST", "/calib/verify", &["gateway", "crypto-service"]),
+    ];
+
+    let state = setup_state();
+    for mode in crate::routes::KNOWN_SERVICE_MODES {
+        let app = crate::routes::build_router_for_service_mode(&state, false, Some(mode));
+        for prefix in ["", "/v1"] {
+            let served = |method: &'static str, path: &str| {
+                let app = app.clone();
+                let uri = format!("{prefix}{path}");
+                async move {
+                    // The opposite method tells a served path (405) from an absent one (404)
+                    // without running its handler.
+                    let probe = if method == "GET" { "DELETE" } else { "GET" };
+                    let request = Request::builder()
+                        .method(probe)
+                        .uri(uri)
+                        .header(INTERNAL_SECRET_HEADER, TEST_INTERNAL_SECRET)
+                        .body(Body::empty())
+                        .expect("request");
+                    match app.oneshot(request).await.expect("response").status() {
+                        StatusCode::METHOD_NOT_ALLOWED => true,
+                        StatusCode::NOT_FOUND => false,
+                        other => panic!("unexpected probe status {other}"),
+                    }
+                }
+            };
+            assert!(served("GET", "/health").await, "{mode} {prefix}/health");
+            for (method, path, owners) in OWNERS {
+                assert_eq!(
+                    served(method, path).await,
+                    owners.contains(&mode),
+                    "{mode} {prefix}{path}"
+                );
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn retired_jwe_routes_reject_without_processing_a_body() {
     let state = setup_state();
