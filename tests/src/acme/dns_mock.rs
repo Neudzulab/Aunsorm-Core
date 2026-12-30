@@ -50,7 +50,7 @@ impl MockDnsProvider {
 
     fn new(fixture: &DnsMockFixture) -> Self {
         assert_eq!(fixture.provider, Self::PROVIDER_NAME);
-        assert!(!fixture.description.trim().is_empty());
+        assert_ne!(fixture.description.trim(), "");
         Self {
             zone_id: fixture.zone.clone(),
             expected_name: fixture.record.fqdn.clone(),
@@ -158,7 +158,7 @@ impl DnsProvider for MockDnsProvider {
 #[tokio::test(flavor = "current_thread")]
 async fn publish_verify_revoke_flow() {
     let dns_fixture: Dns01Fixture = serde_json::from_str(DNS01_FIXTURE).expect("dns01 fixture");
-    assert!(!dns_fixture.description.trim().is_empty());
+    assert_ne!(dns_fixture.description.trim(), "");
     let mock_fixture: DnsMockFixture =
         serde_json::from_str(DNS_MOCK_PUBLISH).expect("mock publish fixture");
     assert_eq!(dns_fixture.expected_name, mock_fixture.record.fqdn);

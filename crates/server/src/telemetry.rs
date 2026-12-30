@@ -186,12 +186,9 @@ pub fn init_tracing(service_name: &str) -> Result<TelemetryGuard, TelemetryError
 }
 
 fn json_logs_enabled() -> bool {
-    env::var("AUNSORM_LOG_FORMAT")
-        .map(|value| value.eq_ignore_ascii_case("json"))
-        .unwrap_or(false)
+    env::var("AUNSORM_LOG_FORMAT").is_ok_and(|value| value.eq_ignore_ascii_case("json"))
         || env::var("AUNSORM_LOG_JSON")
-            .map(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "True"))
-            .unwrap_or(false)
+            .is_ok_and(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "True"))
 }
 
 #[cfg(test)]

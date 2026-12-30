@@ -288,6 +288,23 @@ jobs:
             target
           key: ${{ steps.workspace-cache.outputs.cache-primary-key }}
 
+  workspace-tests:
+    name: Workspace tests and clippy
+    needs: workspace-scope
+    if: needs.workspace-scope.outputs.required == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Install reviewed toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal --component clippy
+      - name: Lint every crate
+        run: cargo +1.100.1 clippy --locked --workspace --all-targets -- -D warnings
+      - name: Test every crate
+        run: cargo +1.100.1 test --locked --workspace --no-fail-fast
+
   workspace-msrv:
     # Preserve the existing required-check name.
     name: Workspace Rust 1.89 locked build

@@ -212,7 +212,7 @@ where
             });
         }
 
-        candidates.sort_by(|a, b| a.expires_at.cmp(&b.expires_at));
+        candidates.sort_by_key(|a| a.expires_at);
         Ok(candidates)
     }
 }

@@ -282,7 +282,6 @@ dependencies = [
  "aunsorm-core",
  "base64 0.22.1",
  "hex",
- "once_cell",
  "rand_core 0.6.4",
  "sha2",
  "thiserror 1.0.69",

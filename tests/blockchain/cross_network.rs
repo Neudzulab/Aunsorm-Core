@@ -147,14 +147,14 @@ pub fn dataset_catalog() -> &'static [DatasetRequirement] {
         DatasetRequirement {
             id: "fabric-to-quorum-transfers-v1",
             fixture_path: "data/blockchain/fabric_to_quorum_transfers.json",
-            documentation_path: "data/blockchain/fabric_to_quorum_transfers.md",
+            documentation_path: "data/blockchain/README.md",
             record_hint: 2,
             required_fields: &FABRIC_TO_QUORUM_FIELDS,
         },
         DatasetRequirement {
             id: "quorum-to-sepolia-settlements-v1",
             fixture_path: "data/blockchain/quorum_to_sepolia_settlements.json",
-            documentation_path: "data/blockchain/quorum_to_sepolia_settlements.md",
+            documentation_path: "data/blockchain/README.md",
             record_hint: 2,
             required_fields: &QUORUM_TO_SEPOLIA_FIELDS,
         },

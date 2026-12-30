@@ -13,7 +13,6 @@ use std::fmt;
 use aunsorm_core::{calib_from_text, salts::Salts, CoreError, KdfPreset, KdfProfile};
 use aunsorm_packet::{decrypt_one_shot, AeadAlgorithm, DecryptParams, PacketError};
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
-use once_cell::sync::Lazy;
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -268,7 +267,7 @@ fn load_vectors() -> Result<Vec<ReferenceCase>, VectorError> {
     raw.into_iter().map(ReferenceCase::try_from).collect()
 }
 
-static REFERENCE_CASES: Lazy<Vec<ReferenceCase>> = Lazy::new(|| {
+static REFERENCE_CASES: std::sync::LazyLock<Vec<ReferenceCase>> = std::sync::LazyLock::new(|| {
     load_vectors().unwrap_or_else(|err| {
         panic!("failed to load python reference vectors: {err}");
     })

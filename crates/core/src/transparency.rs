@@ -635,7 +635,7 @@ mod tests {
     fn revoke_event_has_expected_shape() {
         let event = TransparencyEvent::revoke("key-1", 5, Some("suspected".into()));
         assert_eq!(event.action, TransparencyEventKind::Revoke);
-        assert!(event.public_key.is_empty());
+        assert_eq!(event.public_key, [] as [u8; 0]);
         assert_eq!(event.timestamp, 5);
         assert_eq!(event.note.as_deref(), Some("suspected"));
     }

@@ -183,7 +183,7 @@ impl RetentionPolicyEvaluation {
     }
 
     #[must_use]
-    pub fn is_alarm_active(&self) -> bool {
+    pub const fn is_alarm_active(&self) -> bool {
         !self.mismatches.is_empty()
     }
 }
@@ -235,7 +235,7 @@ impl RetentionSync {
     }
 
     #[must_use]
-    pub fn alarm_is_active(&self) -> bool {
+    pub const fn alarm_is_active(&self) -> bool {
         !self.active_mismatches.is_empty()
     }
 
@@ -285,7 +285,7 @@ mod tests {
             [baseline_snapshot()],
         );
         assert!(!evaluation.is_alarm_active());
-        assert!(evaluation.mismatches().is_empty());
+        assert_eq!(evaluation.mismatches(), []);
     }
 
     #[test]

@@ -416,7 +416,7 @@ pub async fn validate(config: ValidatorConfig) -> Result<ValidationReport, Valid
     let mut endpoint_map: BTreeMap<String, EndpointSpec> = BTreeMap::new();
     for (path, maybe_method, template) in seeds {
         endpoint_map
-            .entry(path.clone())
+            .entry(path)
             .and_modify(|existing| {
                 if let Some(method) = maybe_method.clone() {
                     existing
@@ -437,7 +437,7 @@ pub async fn validate(config: ValidatorConfig) -> Result<ValidationReport, Valid
     for seed_path in &config.seed_paths {
         let normalized = normalize_path(seed_path);
         endpoint_map
-            .entry(normalized.clone())
+            .entry(normalized)
             .or_insert_with(|| EndpointSpec {
                 methods: BTreeMap::new(),
             });

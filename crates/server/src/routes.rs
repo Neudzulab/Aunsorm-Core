@@ -155,8 +155,7 @@ fn detect_service_mode() -> Option<String> {
 
 fn system_time_to_unix_seconds(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0)
+        .map_or(0, |duration| duration.as_secs())
 }
 
 fn audience_to_string(audience: Option<&Audience>, fallback: &str) -> String {
@@ -390,12 +389,12 @@ pub async fn metrics(State(state): State<Arc<ServerState>>) -> Result<impl IntoR
     let now = SystemTime::now();
     let pending = state.auth_request_count().await;
     let active = state.active_token_count(now).await.map_err(|err| {
-        ApiError::server_error(format!("Aktif token sayısı sorgulanamadı: {err}",))
+        ApiError::server_error(format!("Aktif token sayısı sorgulanamadı: {err}"))
     })?;
     let sfu = state.sfu_context_count(now).await;
     let devices = state
         .registered_device_count()
-        .map_err(|err| ApiError::server_error(format!("Kayıtlı cihaz sayısı alınamadı: {err}",)))?;
+        .map_err(|err| ApiError::server_error(format!("Kayıtlı cihaz sayısı alınamadı: {err}")))?;
 
     let metrics_text = format!(
         "# HELP {METRIC_PENDING_AUTH_REQUESTS} Pending PKCE authorization requests\n\
@@ -1967,9 +1966,7 @@ pub async fn security_hmac_verify(
     let signature = URL_SAFE_NO_PAD
         .decode(request.signature.trim_end_matches('='))
         .or_else(|_| STANDARD.decode(&request.signature));
-    let valid = signature
-        .map(|signature_bytes| mac.verify_slice(&signature_bytes).is_ok())
-        .unwrap_or(false);
+    let valid = signature.is_ok_and(|signature_bytes| mac.verify_slice(&signature_bytes).is_ok());
 
     Ok(Json(HmacVerifyResponse {
         valid,
@@ -5500,8 +5497,7 @@ pub fn build_router(state: &Arc<ServerState>) -> Router {
 /// portu `/http3/capabilities` yanıtından okur.
 fn alt_svc_advertise_enabled() -> bool {
     env::var("AUNSORM_ALT_SVC_ADVERTISE")
-        .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true"))
-        .unwrap_or(false)
+        .is_ok_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true"))
 }
 
 fn build_router_with_alt_svc(state: &Arc<ServerState>, advertise_alt_svc: bool) -> Router {
@@ -6484,7 +6480,7 @@ mod session_endpoint_tests {
         let material = session_json["key"]["material"]
             .as_str()
             .expect("key material present");
-        assert!(!material.is_empty());
+        assert_ne!(material, "");
         assert!(session_json["key"]["id"].as_u64().is_some());
         assert!(session_json["key"]["expiresAt"].as_str().is_some());
 
@@ -7165,33 +7161,33 @@ mod jwt_helper_tests {
     #[test]
     fn sanitize_token_input_returns_empty_when_bearer_without_token() {
         let result = sanitize_token_input("Bearer   \n\t");
-        assert!(result.as_ref().is_empty());
+        assert_eq!(result.as_ref(), "");
         assert!(matches!(result, Cow::Owned(_)));
     }
 
     #[test]
     fn sanitize_token_input_rejects_ascii_control_characters_in_token() {
         let result = sanitize_token_input("abc\n123");
-        assert!(result.as_ref().is_empty());
+        assert_eq!(result.as_ref(), "");
         assert!(matches!(result, Cow::Owned(_)));
 
         let result = sanitize_token_input("Bearer token\nvalue");
-        assert!(result.as_ref().is_empty());
+        assert_eq!(result.as_ref(), "");
         assert!(matches!(result, Cow::Owned(_)));
     }
 
     #[test]
     fn sanitize_token_input_rejects_vertical_whitespace_after_bearer() {
         let result = sanitize_token_input("Bearer\nabc");
-        assert!(result.as_ref().is_empty());
+        assert_eq!(result.as_ref(), "");
         assert!(matches!(result, Cow::Owned(_)));
 
         let result = sanitize_token_input("Bearer \nabc");
-        assert!(result.as_ref().is_empty());
+        assert_eq!(result.as_ref(), "");
         assert!(matches!(result, Cow::Owned(_)));
 
         let result = sanitize_token_input("Bearer\r\nabc");
-        assert!(result.as_ref().is_empty());
+        assert_eq!(result.as_ref(), "");
         assert!(matches!(result, Cow::Owned(_)));
     }
 

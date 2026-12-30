@@ -51,7 +51,7 @@ fn fft_agrees_with_direct_dft_for_asymmetric_input() {
             real += sample * cos;
             imaginary += sample * sin;
         }
-        assert!((energy - real * real - imaginary * imaginary).abs() < 1e-10);
+        assert!(f64::mul_add(imaginary, -imaginary, energy - real * real).abs() < 1e-10);
     }
 }
 

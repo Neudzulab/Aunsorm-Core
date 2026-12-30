@@ -14,8 +14,7 @@ pub mod time {
     {
         let seconds = time
             .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_secs())
-            .unwrap_or(0);
+            .map_or(0, |duration| duration.as_secs());
         serializer.serialize_u64(seconds)
     }
 

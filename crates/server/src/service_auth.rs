@@ -93,8 +93,7 @@ impl ServiceAuthConfig {
     pub fn from_env() -> Self {
         let secret = std::env::var("AUNSORM_INTERNAL_SECRET").ok();
         let bypass = std::env::var("AUNSORM_SERVICE_AUTH_DISABLED")
-            .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true"))
-            .unwrap_or(false);
+            .is_ok_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true"));
         let extra = std::env::var("AUNSORM_SERVICE_AUTH_EXTRA_PATHS")
             .map(|raw| raw.split(',').map(str::to_owned).collect())
             .unwrap_or_default();
