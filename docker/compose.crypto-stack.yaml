@@ -13,7 +13,7 @@ services:
     env_file:
       - ../.env
     ports:
-      - "50012:50012"
+      - "${AUNSORM_PUBLISH_ADDR:-0.0.0.0}:50012:50012"
     networks:
       - aunsorm-network
     depends_on:
@@ -28,7 +28,7 @@ services:
     env_file:
       - ../.env
     ports:
-      - "50018:50018"
+      - "${AUNSORM_PUBLISH_ADDR:-0.0.0.0}:50018:50018"
     networks:
       - aunsorm-network
     depends_on:
@@ -43,7 +43,7 @@ services:
     env_file:
       - ../.env
     ports:
-      - "50019:50019"
+      - "${AUNSORM_PUBLISH_ADDR:-0.0.0.0}:50019:50019"
     networks:
       - aunsorm-network
     restart: unless-stopped

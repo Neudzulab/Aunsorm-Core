@@ -15,8 +15,8 @@ services:
     env_file:
       - .env
     ports:
-      - "50010:50010"
-      - "50010:50010/udp"
+      - "${AUNSORM_PUBLISH_ADDR:-0.0.0.0}:50010:50010"
+      - "${AUNSORM_PUBLISH_ADDR:-0.0.0.0}:50010:50010/udp"
     networks:
       - aunsorm-network
     depends_on:
@@ -44,8 +44,8 @@ services:
     env_file:
       - .env
     ports:
-      - "50011:50011"
-      - "50011:50011/udp"
+      - "${AUNSORM_PUBLISH_ADDR:-0.0.0.0}:50011:50011"
+      - "${AUNSORM_PUBLISH_ADDR:-0.0.0.0}:50011:50011/udp"
     volumes:
       - aunsorm-auth-data:/srv/data
     networks:
@@ -61,7 +61,7 @@ services:
     env_file:
       - .env
     ports:
-      - "50012:50012"
+      - "${AUNSORM_PUBLISH_ADDR:-0.0.0.0}:50012:50012"
     networks:
       - aunsorm-network
     restart: unless-stopped
@@ -75,7 +75,7 @@ services:
     env_file:
       - .env
     ports:
-      - "50013:50013"
+      - "${AUNSORM_PUBLISH_ADDR:-0.0.0.0}:50013:50013"
     networks:
       - aunsorm-network
     restart: unless-stopped
@@ -89,7 +89,7 @@ services:
     env_file:
       - .env
     ports:
-      - "50014:50014"
+      - "${AUNSORM_PUBLISH_ADDR:-0.0.0.0}:50014:50014"
     networks:
       - aunsorm-network
     restart: unless-stopped
@@ -103,7 +103,7 @@ services:
     env_file:
       - .env
     ports:
-      - "50015:50015"
+      - "${AUNSORM_PUBLISH_ADDR:-0.0.0.0}:50015:50015"
     volumes:
       - aunsorm-mdm-data:/srv/data
     networks:
@@ -122,7 +122,7 @@ services:
       # The CA key, its certificate and the issuance record stay on the volume.
       AUNSORM_ACME_CA_DIR: /srv/data/acme-ca
     ports:
-      - "50017:50017"
+      - "${AUNSORM_PUBLISH_ADDR:-0.0.0.0}:50017:50017"
     volumes:
       - aunsorm-acme-data:/srv/data
     networks:
@@ -138,7 +138,7 @@ services:
     env_file:
       - .env
     ports:
-      - "50016:50016"
+      - "${AUNSORM_PUBLISH_ADDR:-0.0.0.0}:50016:50016"
     networks:
       - aunsorm-network
     restart: unless-stopped
@@ -152,7 +152,7 @@ services:
     env_file:
       - .env
     ports:
-      - "50018:50018"
+      - "${AUNSORM_PUBLISH_ADDR:-0.0.0.0}:50018:50018"
     networks:
       - aunsorm-network
     restart: unless-stopped
@@ -166,7 +166,7 @@ services:
     env_file:
       - .env
     ports:
-      - "50019:50019"
+      - "${AUNSORM_PUBLISH_ADDR:-0.0.0.0}:50019:50019"
     networks:
       - aunsorm-network
     restart: unless-stopped
@@ -198,7 +198,7 @@ services:
     env_file:
       - .env
     ports:
-      - "50020:50020"
+      - "${AUNSORM_PUBLISH_ADDR:-0.0.0.0}:50020:50020"
     networks:
       - aunsorm-network
     restart: unless-stopped
@@ -212,8 +212,8 @@ services:
     env_file:
       - .env
     ports:
-      - "50021:50021"
-      - "50021:50021/udp"
+      - "${AUNSORM_PUBLISH_ADDR:-0.0.0.0}:50021:50021"
+      - "${AUNSORM_PUBLISH_ADDR:-0.0.0.0}:50021:50021/udp"
     volumes:
       - aunsorm-e2ee-data:/srv/data
     networks:
@@ -229,7 +229,7 @@ services:
     env_file:
       - .env
     ports:
-      - "50022:50022"
+      - "${AUNSORM_PUBLISH_ADDR:-0.0.0.0}:50022:50022"
     networks:
       - aunsorm-network
     restart: unless-stopped
@@ -243,7 +243,7 @@ services:
     env_file:
       - .env
     ports:
-      - "50023:50023"
+      - "${AUNSORM_PUBLISH_ADDR:-0.0.0.0}:50023:50023"
     networks:
       - aunsorm-network
     depends_on:

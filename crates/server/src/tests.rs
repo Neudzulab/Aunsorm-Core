@@ -2965,6 +2965,12 @@ async fn fabric_did_verification_succeeds() {
 }
 
 #[tokio::test]
+async fn strict_mode_knows_no_proof_of_concept_did() {
+    let state = setup_state_with_profile(true, None, None);
+    assert!(state.fabric_registry().document(FABRIC_POC_DID).is_none());
+}
+
+#[tokio::test]
 async fn fabric_did_verification_rejects_tampered_anchor() {
     let state = setup_state();
     let document = state
