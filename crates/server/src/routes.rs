@@ -1362,7 +1362,7 @@ async fn acme_finalize_order(
 async fn read_acme_jws(
     service: &crate::acme::AcmeService,
     request: Request<Body>,
-) -> Result<AcmeJws, Response> {
+) -> Result<AcmeJws, Box<Response>> {
     let (parts, body) = request.into_parts();
     let problem = if is_jose_content_type(&parts.headers) {
         match to_bytes(body, ACME_MAX_BODY_BYTES).await {
@@ -1377,7 +1377,10 @@ async fn read_acme_jws(
     } else {
         AcmeProblem::malformed("Content-Type application/jose+json olarak ayarlanmalıdır")
     };
-    Err(acme_problem_response(&problem, &service.next_nonce().await))
+    Err(Box::new(acme_problem_response(
+        &problem,
+        &service.next_nonce().await,
+    )))
 }
 
 async fn acme_authorization(
@@ -1388,7 +1391,7 @@ async fn acme_authorization(
     let service = state.acme();
     let jws = match read_acme_jws(service, request).await {
         Ok(jws) => jws,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let result = service
         .handle_authorization_lookup(&authorization_id, jws)
@@ -1412,7 +1415,7 @@ async fn acme_challenge(
     let service = state.acme();
     let jws = match read_acme_jws(service, request).await {
         Ok(jws) => jws,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let result = service.handle_challenge(&authorization_id, jws).await;
     let nonce = service.next_nonce().await;
