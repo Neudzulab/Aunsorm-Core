@@ -213,6 +213,7 @@ fn strict_clock_from_env(strict: bool, raw: Option<String>) -> bool {
 }
 
 /// Sunucu yapılandırması.
+#[allow(clippy::struct_excessive_bools)] // Independent settings.
 pub struct ServerConfig {
     pub(crate) listen: SocketAddr,
     pub(crate) issuer: String,
@@ -225,6 +226,8 @@ pub struct ServerConfig {
     pub(crate) previous_ml_dsa_key: Option<MlDsa65PublicKey>,
     /// Sign new tokens with `ml_dsa_key` (`AUNSORM_JWT_SIGNING_ALG=ML-DSA-65`) instead of Ed25519.
     pub(crate) sign_with_ml_dsa: bool,
+    /// The same choice for media tokens (`AUNSORM_MEDIA_TOKEN_SIGNING_ALG`).
+    pub(crate) sign_media_with_ml_dsa: bool,
     pub(crate) require_jwt_kid: bool,
     pub(crate) ledger: LedgerBackend,
     pub(crate) fabric: Option<FabricChaincodeConfig>,
@@ -874,10 +877,13 @@ impl ServerConfig {
         let config = match jwt_ml_dsa_settings(
             &ed_kid,
             env::var("AUNSORM_JWT_SIGNING_ALG"),
+            env::var("AUNSORM_MEDIA_TOKEN_SIGNING_ALG"),
             env::var("AUNSORM_JWT_MLDSA_SEED_B64"),
             env::var("AUNSORM_JWT_MLDSA_KID").ok(),
         )? {
-            Some((key, sign_with_ml_dsa)) => config.with_ml_dsa(key, sign_with_ml_dsa),
+            Some((key, sign, sign_media)) => config
+                .with_ml_dsa(key, sign)
+                .map(|config| config.with_ml_dsa_media_tokens(sign_media)),
             None => Ok(config),
         }?;
         match previous_ml_dsa_settings(
@@ -994,6 +1000,7 @@ impl ServerConfig {
             ml_dsa_key: None,
             previous_ml_dsa_key: None,
             sign_with_ml_dsa: false,
+            sign_media_with_ml_dsa: false,
             require_jwt_kid: false,
             ledger,
             fabric,
@@ -1036,7 +1043,16 @@ impl ServerConfig {
         }
         self.ml_dsa_key = Some(key);
         self.sign_with_ml_dsa = sign_with_ml_dsa;
+        self.sign_media_with_ml_dsa = sign_with_ml_dsa;
         Ok(self)
+    }
+
+    /// Chooses ML-DSA-65 for media tokens apart from the other tokens. Call it after
+    /// [`Self::with_ml_dsa`]; without that key it has no effect.
+    #[must_use]
+    pub const fn with_ml_dsa_media_tokens(mut self, enabled: bool) -> Self {
+        self.sign_media_with_ml_dsa = enabled;
+        self
     }
 
     /// Retains one previous ML-DSA-65 public key for verification only.
@@ -1139,32 +1155,22 @@ fn jwt_key_id_policy(value: Result<String, env::VarError>) -> Result<bool, Serve
 /// - `AUNSORM_JWT_SIGNING_ALG=ML-DSA-65`: new tokens are signed with ML-DSA-65.
 ///   Always requires the seed, strict or not: the services verify each other's
 ///   tokens, so an ephemeral per-process key would break them.
+/// - `AUNSORM_MEDIA_TOKEN_SIGNING_ALG`: the same choice for media tokens only, which
+///   `/security/jwt-verify` checks for the media server. Unset follows the setting above.
 /// - `AUNSORM_JWT_MLDSA_KID`: key id (default `<Ed25519 kid>-mldsa65`).
 ///
-/// Returns `None` when neither a seed nor ML-DSA signing is configured.
+/// Returns the key and whether it signs other tokens and media tokens, or `None` when
+/// neither a seed nor ML-DSA signing is configured.
 fn jwt_ml_dsa_settings(
     ed_kid: &str,
     signing_alg: Result<String, env::VarError>,
+    media_signing_alg: Result<String, env::VarError>,
     seed_b64: Result<String, env::VarError>,
     kid: Option<String>,
-) -> Result<Option<(MlDsa65KeyPair, bool)>, ServerError> {
-    let sign_with_ml_dsa = match signing_alg {
-        Err(env::VarError::NotPresent) => false,
-        Ok(value) => match value.trim() {
-            "" | "EdDSA" => false,
-            "ML-DSA-65" => true,
-            other => {
-                return Err(ServerError::Configuration(format!(
-                    "AUNSORM_JWT_SIGNING_ALG desteklenmiyor: {other} (EdDSA veya ML-DSA-65)"
-                )))
-            }
-        },
-        Err(env::VarError::NotUnicode(_)) => {
-            return Err(ServerError::Configuration(
-                "AUNSORM_JWT_SIGNING_ALG ASCII olmayan karakterler içeriyor".to_string(),
-            ))
-        }
-    };
+) -> Result<Option<(MlDsa65KeyPair, bool, bool)>, ServerError> {
+    let sign = signs_with_ml_dsa("AUNSORM_JWT_SIGNING_ALG", signing_alg)?.unwrap_or(false);
+    let sign_media =
+        signs_with_ml_dsa("AUNSORM_MEDIA_TOKEN_SIGNING_ALG", media_signing_alg)?.unwrap_or(sign);
     let kid = kid
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
@@ -1185,7 +1191,7 @@ fn jwt_ml_dsa_settings(
         }
         // Never an ephemeral ML-DSA key: the auth, e2ee, id and rng services
         // verify each other's tokens, so every process must load the same seed.
-        Err(env::VarError::NotPresent) if sign_with_ml_dsa => {
+        Err(env::VarError::NotPresent) if sign || sign_media => {
             return Err(ServerError::Configuration(
                 "ML-DSA-65 imzası için AUNSORM_JWT_MLDSA_SEED_B64 zorunludur".to_string(),
             ))
@@ -1197,7 +1203,28 @@ fn jwt_ml_dsa_settings(
             ))
         }
     };
-    Ok(key.map(|key| (key, sign_with_ml_dsa)))
+    Ok(key.map(|key| (key, sign, sign_media)))
+}
+
+/// `None` when the setting is absent or empty.
+fn signs_with_ml_dsa(
+    name: &str,
+    value: Result<String, env::VarError>,
+) -> Result<Option<bool>, ServerError> {
+    match value {
+        Err(env::VarError::NotPresent) => Ok(None),
+        Ok(value) => match value.trim() {
+            "" => Ok(None),
+            "EdDSA" => Ok(Some(false)),
+            "ML-DSA-65" => Ok(Some(true)),
+            other => Err(ServerError::Configuration(format!(
+                "{name} desteklenmiyor: {other} (EdDSA veya ML-DSA-65)"
+            ))),
+        },
+        Err(env::VarError::NotUnicode(_)) => Err(ServerError::Configuration(format!(
+            "{name} ASCII olmayan karakterler içeriyor"
+        ))),
+    }
 }
 
 fn validate_previous_ml_dsa(
@@ -1346,13 +1373,15 @@ mod tests {
             "ed",
             Err(env::VarError::NotPresent),
             Err(env::VarError::NotPresent),
+            Err(env::VarError::NotPresent),
             None,
         )
         .expect("settings");
         assert!(none.is_none());
 
-        let (key, sign) = jwt_ml_dsa_settings(
+        let (key, sign, sign_media) = jwt_ml_dsa_settings(
             "ed",
+            Err(env::VarError::NotPresent),
             Err(env::VarError::NotPresent),
             Ok(STANDARD.encode([5_u8; 32])),
             None,
@@ -1360,7 +1389,7 @@ mod tests {
         .expect("settings")
         .expect("key");
         assert!(
-            !sign,
+            !sign && !sign_media,
             "a seed alone publishes the key but keeps EdDSA signing"
         );
         assert_eq!(key.kid(), "ed-mldsa65");
@@ -1373,24 +1402,30 @@ mod tests {
                 "ed",
                 Ok("ML-DSA-65".into()),
                 Err(env::VarError::NotPresent),
+                Err(env::VarError::NotPresent),
                 Some("pq".into()),
             )
             .is_err(),
             "no ephemeral ML-DSA key: services must share one seed"
         );
-        let (key, sign) = jwt_ml_dsa_settings(
+        let (key, sign, sign_media) = jwt_ml_dsa_settings(
             "ed",
             Ok(" ML-DSA-65 ".into()),
+            Err(env::VarError::NotPresent),
             Ok(STANDARD.encode([2_u8; 32])),
             Some("pq".into()),
         )
         .expect("settings")
         .expect("key");
-        assert!(sign);
+        assert!(
+            sign && sign_media,
+            "media tokens follow the general setting"
+        );
         assert_eq!(key.kid(), "pq");
         assert!(jwt_ml_dsa_settings(
             "ed",
             Ok("RS256".into()),
+            Err(env::VarError::NotPresent),
             Err(env::VarError::NotPresent),
             None,
         )
@@ -1398,6 +1433,7 @@ mod tests {
         assert!(jwt_ml_dsa_settings(
             "ed",
             Ok("ml-dsa-65".into()),
+            Err(env::VarError::NotPresent),
             Ok(STANDARD.encode([2_u8; 32])),
             None,
         )
@@ -1405,10 +1441,39 @@ mod tests {
         assert!(jwt_ml_dsa_settings(
             "ed",
             Err(env::VarError::NotPresent),
+            Err(env::VarError::NotPresent),
             Ok(STANDARD.encode([1_u8; 16])),
             None,
         )
         .is_err());
+    }
+
+    #[test]
+    fn media_tokens_can_use_ml_dsa_alone() {
+        let settings = |general: &str, media: &str, seed: bool| {
+            jwt_ml_dsa_settings(
+                "ed",
+                Ok(general.into()),
+                Ok(media.into()),
+                if seed {
+                    Ok(STANDARD.encode([2_u8; 32]))
+                } else {
+                    Err(env::VarError::NotPresent)
+                },
+                None,
+            )
+        };
+        let chosen = |general, media| {
+            let (_, sign, sign_media) = settings(general, media, true)
+                .expect("settings")
+                .expect("key");
+            (sign, sign_media)
+        };
+        assert_eq!(chosen("", "ML-DSA-65"), (false, true));
+        assert_eq!(chosen("ML-DSA-65", "EdDSA"), (true, false));
+        assert_eq!(chosen("ML-DSA-65", ""), (true, true));
+        assert!(settings("", "ML-DSA-65", false).is_err(), "needs the seed");
+        assert!(settings("", "RS256", true).is_err());
     }
 
     #[test]

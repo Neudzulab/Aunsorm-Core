@@ -1865,6 +1865,7 @@ pub struct ServerState {
     token_ttl: Duration,
     strict: bool,
     signer: JwtSigner,
+    media_signer: JwtSigner,
     verifier: JwtVerifier,
     require_jwt_kid: bool,
     jwks: Jwks,
@@ -1928,6 +1929,7 @@ impl ServerState {
             ml_dsa_key,
             previous_ml_dsa_key,
             sign_with_ml_dsa,
+            sign_media_with_ml_dsa,
             require_jwt_kid,
             ledger,
             fabric: fabric_chaincode,
@@ -1941,7 +1943,8 @@ impl ServerState {
         } = config;
         // Ed25519 stays the transparency-log key. An optional ML-DSA-65 key is
         // published in the JWKS and accepted by the verifier; it signs new tokens
-        // only with AUNSORM_JWT_SIGNING_ALG=ML-DSA-65 (Aunsorm PQ plan, Evre 2).
+        // only with AUNSORM_JWT_SIGNING_ALG or AUNSORM_MEDIA_TOKEN_SIGNING_ALG set to
+        // ML-DSA-65 (Aunsorm PQ plan, Evre 2).
         let public = key_pair.public_key();
         let public_jwk = public.to_jwk();
         let mut verification_keys = vec![VerificationKey::Ed25519(public.clone())];
@@ -1967,10 +1970,12 @@ impl ServerState {
             jwks_keys.push(jwk);
             verification_keys.push(VerificationKey::MlDsa65(previous));
         }
-        let signer = match ml_dsa_key {
-            Some(ml_dsa) if sign_with_ml_dsa => JwtSigner::new_ml_dsa_65(ml_dsa),
-            _ => JwtSigner::new(key_pair),
+        let signer_for = |post_quantum: bool| match &ml_dsa_key {
+            Some(ml_dsa) if post_quantum => JwtSigner::new_ml_dsa_65(ml_dsa.clone()),
+            _ => JwtSigner::new(key_pair.clone()),
         };
+        let signer = signer_for(sign_with_ml_dsa);
+        let media_signer = signer_for(sign_media_with_ml_dsa);
         let store: Arc<dyn JtiStore> = match &ledger {
             LedgerBackend::Memory => Arc::new(InMemoryJtiStore::default()),
             LedgerBackend::Sqlite(path) => Arc::new(SqliteJtiStore::open(path)?),
@@ -2032,6 +2037,7 @@ impl ServerState {
             token_ttl,
             strict,
             signer,
+            media_signer,
             verifier,
             require_jwt_kid,
             jwks,
@@ -2168,6 +2174,11 @@ impl ServerState {
 
     pub const fn signer(&self) -> &JwtSigner {
         &self.signer
+    }
+
+    /// Signs the media tokens that only `/security/jwt-verify` checks.
+    pub const fn media_signer(&self) -> &JwtSigner {
+        &self.media_signer
     }
 
     pub const fn verifier(&self) -> &JwtVerifier {
