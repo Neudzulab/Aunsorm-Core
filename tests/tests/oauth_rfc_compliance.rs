@@ -545,7 +545,7 @@ async fn token_exchange_rejects_mismatched_client_id() {
         "grant_type": "authorization_code",
         "code": begin.code,
         "code_verifier": verifier,
-        "client_id": "evil-client",
+        "client_id": "webapp-123",
         "redirect_uri": "https://app.example.com/callback"
     });
     let error = exchange_code_error(&mut app, payload, StatusCode::UNAUTHORIZED).await;
