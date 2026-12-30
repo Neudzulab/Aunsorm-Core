@@ -1455,6 +1455,24 @@ async fn acme_get_certificate(
     }
 }
 
+/// CA'nın iptal listesi; sertifikaların CRL dağıtım noktası buradır.
+async fn acme_revocation_list(State(state): State<Arc<ServerState>>) -> Response {
+    match state.acme().revocation_list() {
+        Ok(der) => (
+            [
+                (header::CONTENT_TYPE, "application/pkix-crl"),
+                (header::CACHE_CONTROL, "public, max-age=300"),
+            ],
+            der,
+        )
+            .into_response(),
+        Err(error) => {
+            tracing::error!(%error, "ACME iptal listesi üretilemedi");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
 async fn acme_revoke_certificate(
     State(state): State<Arc<ServerState>>,
     request: Request<Body>,
@@ -5307,6 +5325,7 @@ fn build_service_mode_router(service_mode: Option<&str>) -> Router<Arc<ServerSta
                 .route("/acme/challenge/:id", post(acme_challenge))
                 .route("/acme/cert/:id", get(acme_get_certificate))
                 .route("/acme/revoke-cert", post(acme_revoke_certificate))
+                .route("/acme/crl", get(acme_revocation_list))
                 .route("/acme/validation/http-01", post(acme::publish_http01))
                 .route(
                     "/acme/validation/http-01/:token",
@@ -5427,6 +5446,7 @@ fn build_service_mode_router(service_mode: Option<&str>) -> Router<Arc<ServerSta
                 .route("/acme/challenge/:id", post(acme_challenge))
                 .route("/acme/cert/:id", get(acme_get_certificate))
                 .route("/acme/revoke-cert", post(acme_revoke_certificate))
+                .route("/acme/crl", get(acme_revocation_list))
                 .route("/acme/validation/http-01", post(acme::publish_http01))
                 .route(
                     "/acme/validation/http-01/:token",

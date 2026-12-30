@@ -27,6 +27,22 @@ HOST=<HOST> docker compose -f docker/compose.identity-stack.yaml up --build
 HOST=<HOST> docker compose -f docker/compose.crypto-stack.yaml up --build
 ```
 
+## Portları hangi adres açar
+
+Portlar varsayılan olarak sunucunun bütün adreslerinde açılır. Yalnız bu makineden ve
+kapsayıcılardan erişilsin istiyorsanız Docker köprü adresini yazın:
+
+```bash
+docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}'   # çoğunlukla 172.17.0.1
+echo 'AUNSORM_PUBLISH_ADDR=172.17.0.1' >> docker/.env
+docker compose -f docker/compose.zasian-stack.yaml up -d --no-build
+```
+
+Başka compose projelerindeki kapsayıcılar `host.docker.internal` ile ulaşmayı sürdürür.
+Kökteki `compose.yaml` aynı değişkeni kökteki `.env` dosyasından okur. Başka bir makineden
+bağlanan bir istemci varsa o makinenin ulaştığı adresi yazın ve güvenlik duvarında yalnız ona
+izin verin.
+
 Tam platform kurulumu için kökteki `compose.yaml` dosyasını kullanmaya devam edin.
 
 ## Prebuilt preview images

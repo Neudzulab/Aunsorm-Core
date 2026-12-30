@@ -41,7 +41,7 @@ class PreviewInputsTest(unittest.TestCase):
     def test_changed_or_added_input_requires_review(self):
         source = (DIRECTORY / "Dockerfile.auth").read_text(encoding="utf-8")
         for modified in (
-            source.replace("rustlang/rust:nightly", "rustlang/rust:latest"),
+            source.replace("rust:1.100.1-bookworm@", "rust:latest@"),
             source + "\nFROM busybox AS extra\n",
             "\n" + source,
         ):

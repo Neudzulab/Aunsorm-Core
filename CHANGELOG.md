@@ -31,8 +31,28 @@ for existing changes and attributions.
   and remains a one-way chain with a single sender.
 - `aunsorm-jwt`: `JwtVerifier::with_required_expiration` rejects tokens that
   carry no `exp`. Verifiers that do not opt in behave as before.
+- `aunsorm-server`: ACME offers `dns-01` next to `http-01` and issues wildcard
+  names through `dns-01`. `GET /acme/crl` serves a signed revocation list and
+  issued certificates carry its address. CAA records (RFC 8659, with the
+  `accounturi` and `validationmethods` parameters) are checked before every
+  certificate; `AUNSORM_ACME_CAA_IDENTITY` names this CA and defaults to the
+  issuer host.
+- `aunsorm-server`: `AUNSORM_ACME_CA_DIR` keeps the ACME CA key, its certificate
+  and the record of issued certificates, so a restart keeps the same CA and an
+  account can still revoke what it was issued before. The bundled compose files
+  set it for `acme-service`. Without it the CA is temporary, and with
+  `AUNSORM_STRICT=1` the server then refuses new certificate orders.
 
 ### Changed
+- Docker builds use the stable `rust:1.100.1-bookworm` image instead of the
+  moving nightly tag, and every base image is pinned by digest. Dependabot
+  proposes updates. The Zasian stack's gateway moves from nginx 1.27 to 1.30.
+- Compose files publish their ports on `AUNSORM_PUBLISH_ADDR` (default
+  `0.0.0.0`, as before).
+- `config/kubernetes`: the services run in strict mode, without root, with a
+  read-only file system and a persistent ledger for `auth-service`, which no
+  longer scales beyond one replica because its ledger is a local file. The
+  manifest lists the secrets the services really read.
 - `aunsorm-jwt`: `JwtSigner::key_pair` returns `Option<&Ed25519KeyPair>`; `Jwk`
   gains `pub_key` (serialized as `pub`, omitted when empty); `crv` and `x` are
   omitted when empty.
@@ -66,6 +86,8 @@ for existing changes and attributions.
   raw coordinate, are created owner-only (`0600`).
 - `aunsorm-server`: a 500 response carries a fixed description; the cause is
   written to the server log only.
+- `aunsorm-server`: strict mode no longer registers the proof-of-concept
+  Fabric DID, whose key is derived from a constant in the source.
 - `aunsorm-server` ACME: at most 1 024 challenge publications of each type are
   kept in memory.
 - `scripts/strict_preflight.py` reads `AUNSORM_STRICT` the way the server does

@@ -705,7 +705,7 @@ async fn acme_directory_and_order_flow() {
     let authz_url = Url::parse(&order.authorizations[0]).expect("authz url");
     let authz = acme_test_post(&app, &state, &key, &account.kid, &authz_url).await;
     let authz = aunsorm_acme::Authorization::from_json_value(authz).expect("authorization");
-    assert_eq!(authz.challenges().len(), 1);
+    assert_eq!(authz.challenges().len(), 2);
     let challenge = &authz.challenges()[0];
     acme_test_publish(&state, &key, challenge.token().expect("token"));
     let validated = acme_test_post(&app, &state, &key, &account.kid, challenge.url()).await;
@@ -2962,6 +2962,12 @@ async fn fabric_did_verification_succeeds() {
     assert_eq!(verification.status, "active");
     assert!(verification.service.is_some());
     assert!(verification.verification_method.public_key_base64.len() >= 40);
+}
+
+#[tokio::test]
+async fn strict_mode_knows_no_proof_of_concept_did() {
+    let state = setup_state_with_profile(true, None, None);
+    assert!(state.fabric_registry().document(FABRIC_POC_DID).is_none());
 }
 
 #[tokio::test]
@@ -5494,23 +5500,318 @@ async fn acme_authorizations_belong_to_one_account() {
 }
 
 #[tokio::test]
-async fn acme_refuses_wildcards_and_oversized_orders() {
+async fn acme_refuses_oversized_orders() {
     let state = setup_state();
     let key = Ed25519AccountKey::from_seed([17_u8; 32]);
     let kid = acme_test_account(&state, &key).await;
-    let wildcard = NewOrderRequest::builder()
-        .identifier(OrderIdentifier::dns("*.example.com").expect("dns"))
-        .build()
-        .expect("order");
     let mut oversized = NewOrderRequest::builder();
     for index in 0..=100 {
         oversized = oversized
             .identifier(OrderIdentifier::dns(&format!("n{index}.example.com")).expect("dns"));
     }
-    for request in [wildcard, oversized.build().expect("order")] {
-        let problem = acme_test_unvalidated_order(&state, &key, &kid, &request)
+    let request = oversized.build().expect("order");
+    let problem = acme_test_unvalidated_order(&state, &key, &kid, &request)
+        .await
+        .expect_err("order must be refused");
+    assert_eq!(problem.status(), StatusCode::BAD_REQUEST);
+}
+
+/// `_acme-challenge` TXT kaydına bir dns-01 yanıtı ekler.
+fn acme_test_publish_dns(
+    state: &Arc<ServerState>,
+    key: &Ed25519AccountKey,
+    domain: &str,
+    token: &str,
+) {
+    let identifier = OrderIdentifier::dns(domain).expect("dns");
+    let record =
+        aunsorm_acme::Dns01TxtRecord::new(token, &identifier, &key.jwk_thumbprint()).expect("txt");
+    let mut records = state.acme().dns().txt_records.lock().expect("txt records");
+    records
+        .entry(record.name().to_owned())
+        .or_default()
+        .push(record.value().to_owned());
+}
+
+#[tokio::test]
+async fn acme_wildcards_are_proven_through_dns_only() {
+    let state = setup_state();
+    let key = Ed25519AccountKey::from_seed([18_u8; 32]);
+    let kid = acme_test_account(&state, &key).await;
+    let names = ["*.example.com".to_owned(), "example.com".to_owned()];
+    let request = NewOrderRequest::builder()
+        .identifier(OrderIdentifier::dns(&names[0]).expect("dns"))
+        .identifier(OrderIdentifier::dns(&names[1]).expect("dns"))
+        .identifier(OrderIdentifier::ip("192.0.2.7").expect("ip"))
+        .build()
+        .expect("order");
+    let order = acme_test_unvalidated_order(&state, &key, &kid, &request)
+        .await
+        .expect("order");
+
+    let mut authorizations = Vec::new();
+    for index in 0..3 {
+        let url =
+            Url::parse(&format!("https://issuer/acme/authz/{}-0{index}", order.0)).expect("url");
+        authorizations.push(acme_test_post(&build_router(&state), &state, &key, &kid, &url).await);
+    }
+    let offered = |index: usize| {
+        let body: &Value = &authorizations[index];
+        body["challenges"]
+            .as_array()
+            .expect("challenges")
+            .iter()
+            .map(|entry| entry["type"].as_str().expect("type").to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(offered(0), ["dns-01"]);
+    assert_eq!(offered(1), ["http-01", "dns-01"]);
+    assert_eq!(offered(2), ["http-01"]);
+    // RFC 8555 §7.1.4: joker işareti adda değil, ayrı alanda bildirilir.
+    assert_eq!(authorizations[0]["identifier"]["value"], "example.com");
+    assert_eq!(authorizations[0]["wildcard"], true);
+    assert!(authorizations[1].get("wildcard").is_none());
+
+    // Joker ad için http-01 challenge'ı yoktur.
+    let url = Url::parse(&format!("https://issuer/acme/challenge/{}-00", order.0)).expect("url");
+    let jws = key
+        .sign_payload(
+            &[],
+            &acme_test_nonce(&state).await,
+            &url,
+            KeyBinding::Kid(&kid),
+        )
+        .expect("jws");
+    let problem = state
+        .acme()
+        .handle_challenge(&format!("{}-00", order.0), jws)
+        .await
+        .expect_err("no http-01 for a wildcard");
+    assert_eq!(problem.status(), StatusCode::UNAUTHORIZED);
+
+    // İki ad aynı kayıt adını kullanır; iki değer yan yana durur.
+    let request = NewOrderRequest::builder()
+        .identifier(OrderIdentifier::dns(&names[0]).expect("dns"))
+        .identifier(OrderIdentifier::dns(&names[1]).expect("dns"))
+        .build()
+        .expect("order");
+    let order = acme_test_unvalidated_order(&state, &key, &kid, &request)
+        .await
+        .expect("order");
+    for (index, name) in names.iter().enumerate() {
+        let url =
+            Url::parse(&format!("https://issuer/acme/authz/{}-0{index}", order.0)).expect("url");
+        let body = acme_test_post(&build_router(&state), &state, &key, &kid, &url).await;
+        let challenge = body["challenges"]
+            .as_array()
+            .and_then(|entries| entries.iter().find(|entry| entry["type"] == "dns-01"))
+            .expect("dns-01");
+        acme_test_publish_dns(
+            &state,
+            &key,
+            name,
+            challenge["token"].as_str().expect("token"),
+        );
+    }
+    for index in 0..2 {
+        let id = format!("{}-0{index}-dns", order.0);
+        assert_eq!(acme_test_validate(&state, &key, &kid, &id).await, "valid");
+    }
+    let csr = CertificateParams::new(names.to_vec()).expect("params");
+    let der = acme_test_finalize(&state, &key, &kid, &order, &csr)
+        .await
+        .expect("wildcard certificate");
+    let (_, certificate) = X509Certificate::from_der(&der).expect("certificate");
+    let san = certificate
+        .subject_alternative_name()
+        .expect("san")
+        .expect("san");
+    assert_eq!(san.value.general_names.len(), 2);
+}
+
+#[tokio::test]
+async fn acme_dns_proof_must_match_and_settles_the_authorization() {
+    let state = setup_state();
+    let key = Ed25519AccountKey::from_seed([19_u8; 32]);
+    let kid = acme_test_account(&state, &key).await;
+    let request = NewOrderRequest::builder()
+        .identifier(OrderIdentifier::dns("example.com").expect("dns"))
+        .build()
+        .expect("order");
+    let order = acme_test_unvalidated_order(&state, &key, &kid, &request)
+        .await
+        .expect("order");
+    let id = format!("{}-00", order.0);
+    // http-01 belirteci dns-01 kanıtı yerine geçmez.
+    let token = acme_test_token(&state, &key, &kid, &id).await;
+    acme_test_publish_dns(&state, &key, "example.com", &token);
+    assert_eq!(
+        acme_test_validate(&state, &key, &kid, &format!("{id}-dns")).await,
+        "invalid"
+    );
+    // Sonuçlanan authorization öteki challenge ile yeniden açılmaz.
+    acme_test_publish(&state, &key, &token);
+    assert_eq!(acme_test_validate(&state, &key, &kid, &id).await, "pending");
+    let csr = CertificateParams::new(vec!["example.com".to_string()]).expect("params");
+    assert!(acme_test_finalize(&state, &key, &kid, &order, &csr)
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn acme_issues_only_where_caa_records_permit_it() {
+    let state = setup_state();
+    let key = Ed25519AccountKey::from_seed([20_u8; 32]);
+    let kid = acme_test_account(&state, &key).await;
+    let request = NewOrderRequest::builder()
+        .identifier(OrderIdentifier::dns("example.com").expect("dns"))
+        .build()
+        .expect("order");
+    let csr = CertificateParams::new(vec!["example.com".to_string()]).expect("params");
+    let order = acme_test_order(&state, &key, &kid, &request)
+        .await
+        .expect("order");
+    let record = |value: &str| crate::acme_dns::CaaRecord {
+        critical: false,
+        tag: "issue".to_owned(),
+        value: value.to_owned(),
+    };
+    for (records, permitted) in [
+        (Ok(vec![record("other.example")]), false),
+        (Err(crate::acme_dns::DnsLookupError), false),
+        (Ok(vec![record("issuer; validationmethods=http-01")]), true),
+    ] {
+        state
+            .acme()
+            .dns()
+            .caa_records
+            .lock()
+            .expect("caa records")
+            .insert("example.com".to_owned(), records);
+        let result = acme_test_finalize(&state, &key, &kid, &order, &csr).await;
+        // Reddedilen order açık kalır; kayıt düzelince aynı order sonuçlanır.
+        assert_eq!(result.is_ok(), permitted);
+        if let Err(problem) = result {
+            assert_eq!(problem.status(), StatusCode::FORBIDDEN);
+        }
+    }
+}
+
+#[tokio::test]
+async fn acme_revocations_are_published_in_a_signed_list() {
+    let state = setup_state();
+    let key = Ed25519AccountKey::from_seed([21_u8; 32]);
+    let kid = acme_test_account(&state, &key).await;
+    let stranger = Ed25519AccountKey::from_seed([22_u8; 32]);
+    let stranger_kid = acme_test_account(&state, &stranger).await;
+    let request = NewOrderRequest::builder()
+        .identifier(OrderIdentifier::dns("example.com").expect("dns"))
+        .build()
+        .expect("order");
+    let order = acme_test_order(&state, &key, &kid, &request)
+        .await
+        .expect("order");
+    let csr = CertificateParams::new(vec!["example.com".to_string()]).expect("params");
+    let der = acme_test_finalize(&state, &key, &kid, &order, &csr)
+        .await
+        .expect("certificate");
+    let (_, leaf) = X509Certificate::from_der(&der).expect("leaf");
+    assert!(leaf.extensions().iter().any(|extension| extension
+        .value
+        .windows(23)
+        .any(|part| part == b"https://issuer/acme/crl")));
+
+    let url = Url::parse("https://issuer/acme/revoke-cert").expect("url");
+    let payload = json!({ "certificate": URL_SAFE_NO_PAD.encode(&der), "reason": 1 });
+    for (key, kid, permitted) in [
+        (&stranger, &stranger_kid, false),
+        (&key, &kid, true),
+        (&key, &kid, false),
+    ] {
+        let jws = key
+            .sign_json(
+                &payload,
+                &acme_test_nonce(&state).await,
+                &url,
+                KeyBinding::Kid(kid),
+            )
+            .expect("jws");
+        let result = state.acme().revoke_certificate(jws).await;
+        assert_eq!(result.is_ok(), permitted);
+
+        let response = build_router(&state)
+            .oneshot(
+                Request::builder()
+                    .uri("/acme/crl")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
             .await
-            .expect_err("order must be refused");
-        assert_eq!(problem.status(), StatusCode::BAD_REQUEST);
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/pkix-crl"
+        );
+        let list = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let (_, list) =
+            x509_parser::revocation_list::CertificateRevocationList::from_der(&list).expect("crl");
+        let revoked: Vec<_> = list
+            .iter_revoked_certificates()
+            .map(|entry| entry.serial().clone())
+            .collect();
+        let expected = if kid == &stranger_kid {
+            Vec::new()
+        } else {
+            vec![leaf.serial.clone()]
+        };
+        assert_eq!(revoked, expected);
+    }
+    assert!(state.acme().certificate_pem_bundle(&order.0).await.is_err());
+}
+
+#[tokio::test]
+async fn acme_strict_mode_issues_only_from_a_persistent_ca() {
+    let folder = tempfile::tempdir().expect("folder");
+    let key = Ed25519AccountKey::from_seed([23_u8; 32]);
+    for (directory, status) in [
+        (None, Some(StatusCode::SERVICE_UNAVAILABLE)),
+        (Some(folder.path()), None),
+    ] {
+        let service = crate::acme::AcmeService::new("https://issuer", directory, true)
+            .expect("the service starts either way");
+        let nonce = || async { ReplayNonce::parse(service.next_nonce().await).expect("nonce") };
+        let account = NewAccountRequest::builder()
+            .terms_of_service_agreed(true)
+            .build();
+        let jws = key
+            .sign_json(
+                &account,
+                &nonce().await,
+                service.new_account_url(),
+                KeyBinding::Jwk,
+            )
+            .expect("jws");
+        let kid = service
+            .handle_new_account(jws)
+            .await
+            .expect("account")
+            .location;
+        let order = NewOrderRequest::builder()
+            .identifier(OrderIdentifier::dns("example.com").expect("dns"))
+            .build()
+            .expect("order");
+        let jws = key
+            .sign_json(
+                &order,
+                &nonce().await,
+                service.new_order_url(),
+                KeyBinding::Kid(&kid),
+            )
+            .expect("jws");
+        let refused = service.handle_new_order(jws).await.err();
+        assert_eq!(refused.map(|problem| problem.status()), status);
     }
 }

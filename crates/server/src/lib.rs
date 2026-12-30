@@ -34,6 +34,8 @@
 //! Aunsorm OAuth benzeri sunucu bileşeni.
 
 mod acme;
+mod acme_ca;
+mod acme_dns;
 mod acme_http01;
 mod clock_refresh;
 mod config;

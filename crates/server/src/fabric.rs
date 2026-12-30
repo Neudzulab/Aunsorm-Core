@@ -189,12 +189,24 @@ impl FabricDidRegistry {
             },
         };
         documents.insert(document.did.clone(), document);
-        Ok(Self {
+        Ok(Self::with_documents(documents))
+    }
+
+    /// A registry that knows no DID, so every verification is refused.
+    ///
+    /// The key of the proof-of-concept DID is derived from a constant in this file.
+    /// Anyone can sign with it, so strict mode does not register that DID.
+    pub fn empty() -> Self {
+        Self::with_documents(HashMap::new())
+    }
+
+    fn with_documents(documents: HashMap<String, FabricDidDocument>) -> Self {
+        Self {
             documents: Arc::new(documents),
             allowed_clock_skew_ms: DEFAULT_CLOCK_SKEW_MS,
             cache_ttl: DEFAULT_DID_CACHE_TTL,
             cache: RwLock::new(HashMap::new()),
-        })
+        }
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
