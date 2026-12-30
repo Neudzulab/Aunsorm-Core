@@ -53,6 +53,18 @@ for existing changes and attributions.
   Ed25519 signatures are checked with strict verification and small-order
   keys are refused on JWK import; `InMemoryJtiStore` no longer scans every
   live identifier on each insert.
+- `aunsorm-kms`: `Debug` output of the configuration types no longer contains
+  access tokens, the Azure `local_private_key` or the local store key.
+- `aunsorm-cli`: `--metadata-out` and `--coord-raw-out` files, which carry the
+  raw coordinate, are created owner-only (`0600`).
+- `aunsorm-server`: a 500 response carries a fixed description; the cause is
+  written to the server log only.
+- `aunsorm-server` ACME: at most 1 024 challenge publications of each type are
+  kept in memory.
+- `scripts/strict_preflight.py` reads `AUNSORM_STRICT` the way the server does
+  and reports a value that would stop it from starting.
+- `apps/web`: `AunsormOAuthClient.handleCallback` throws when there is neither
+  a stored state nor an override to compare the callback with.
 - `aunsorm-packet`: derived packet keys are erased on drop; `Debug` output of
   `DecryptOk` and `SessionMetadata` no longer contains the plaintext or the
   secret coordinate.

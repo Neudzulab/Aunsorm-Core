@@ -499,7 +499,11 @@ export class AunsormOAuthClient {
 
     const expectedState = storedState ?? expectedStateOverride;
 
-    if (expectedState && returnedState !== expectedState) {
+    if (!expectedState) {
+      throw new Error('No expected state to compare the callback with; pass expectedStateOverride.');
+    }
+
+    if (returnedState !== expectedState) {
       throw new Error('State mismatch detected during callback handling.');
     }
 

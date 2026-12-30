@@ -182,6 +182,20 @@ describe('AunsormOAuthClient', () => {
     ).toThrow(/State mismatch/);
   });
 
+  it('rejects a callback when there is no expected state to compare with', () => {
+    const client = new AunsormOAuthClient({
+      baseUrl: 'https://auth.example.com',
+      randomSource: deterministicRandom,
+    });
+
+    expect(() =>
+      client.handleCallback('https://app.example.com/callback?code=def&state=any-state'),
+    ).toThrow(/No expected state/);
+    expect(() => client.handleCallback('https://app.example.com/callback?code=def')).toThrow(
+      /No expected state/,
+    );
+  });
+
   it('rejects mismatched override when stored state is present', () => {
     const store = new MemoryStore();
     store.setItem('aunsorm.oauth.state', 'stored-state');

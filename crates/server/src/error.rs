@@ -91,6 +91,9 @@ impl ErrorBody {
     }
 }
 
+/// Description sent with every 500 response; the cause is only logged.
+const INTERNAL_ERROR_DESCRIPTION: &str = "Sunucu isteği tamamlayamadı";
+
 /// HTTP düzeyinde hata türü.
 #[derive(Debug)]
 pub struct ApiError {
@@ -184,7 +187,39 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let Self { status, body } = self;
+        let Self { status, mut body } = self;
+        if status == StatusCode::INTERNAL_SERVER_ERROR {
+            // The cause may name internal services or paths; it belongs in the log.
+            tracing::error!(error = body.error, cause = %body.error_description, "request failed");
+            INTERNAL_ERROR_DESCRIPTION.clone_into(&mut body.error_description);
+        }
         (status, Json(body)).into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn body_text(error: ApiError) -> String {
+        let response = error.into_response();
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("body");
+        String::from_utf8(bytes.to_vec()).expect("utf-8")
+    }
+
+    #[tokio::test]
+    async fn a_500_response_does_not_carry_its_cause() {
+        let text = body_text(ApiError::server_error("db.internal:5432 refused")).await;
+        assert!(!text.contains("db.internal"), "{text}");
+        assert!(text.contains("server_error"), "{text}");
+        assert!(text.contains(INTERNAL_ERROR_DESCRIPTION), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_client_error_keeps_its_description() {
+        let text = body_text(ApiError::invalid_request("code_verifier eksik")).await;
+        assert!(text.contains("code_verifier eksik"), "{text}");
     }
 }
