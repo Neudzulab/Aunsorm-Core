@@ -6,7 +6,16 @@
 # 5. Validate autoscaling with `kubectl get hpa -n aunsorm-platform` after workload traffic ramps.
 #
 # Placeholder secrets required before production rollout:
-# - `aunsorm-app-secrets` (DATABASE_URL, JWT_SIGNING_KEY, KMS_MASTER_KEY)
+# - `aunsorm-app-secrets`. The services run in strict mode and do not start without:
+#     AUNSORM_JWT_SEED_B64, AUNSORM_JWT_KID        signing key, the same for every service
+#     AUNSORM_INTERNAL_SECRET                      at least 24 characters
+#     AUNSORM_SERVICE_CLIENT_SECRET                service login
+#     AUNSORM_ROLE_BINDINGS, AUNSORM_MFA_SECRETS   JSON, `{}` when unused
+#     AUNSORM_CALIBRATION_FINGERPRINT              64 hex characters
+#     AUNSORM_CLOCK_ATTESTATION, AUNSORM_CLOCK_REFRESH_URL
+#   Add AUNSORM_TAKEMDM_CLIENT_SECRET if TakeMDM signs in here, and DATABASE_URL for the
+#   PostgreSQL backup job. Check the values before creating the secret:
+#     python3 -I scripts/strict_preflight.py secrets.env
 # - `aunsorm-image-pull` (registry credentials, only if private registry is used)
 ---
 apiVersion: v1
@@ -24,6 +33,9 @@ metadata:
   labels:
     app.kubernetes.io/part-of: aunsorm
 data:
+  # Development defaults are part of the public source; never run a cluster without this.
+  AUNSORM_STRICT: "1"
+  AUNSORM_LEDGER_PATH: /srv/data/ledger.db
   RUST_LOG: info
   AUNSORM_LOG_FORMAT: json
   AUNSORM_OTEL_ENDPOINT: http://aunsorm-otel-collector.aunsorm-platform.svc.cluster.local:4318
@@ -57,6 +69,13 @@ spec:
         app: aunsorm-gateway
         app.kubernetes.io/part-of: aunsorm
     spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       imagePullSecrets:
         - name: aunsorm-image-pull
       containers:
@@ -66,6 +85,16 @@ spec:
           ports:
             - name: http
               containerPort: 50010
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /srv/data
+            - name: tmp
+              mountPath: /tmp
           envFrom:
             - configMapRef:
                 name: aunsorm-shared-config
@@ -90,6 +119,11 @@ spec:
             limits:
               cpu: 500m
               memory: 512Mi
+      volumes:
+        - name: data
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service
@@ -133,6 +167,11 @@ spec:
         target:
           type: Utilization
           averageUtilization: 70
+      volumes:
+        - name: data
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
@@ -148,6 +187,20 @@ spec:
     matchLabels:
       app: aunsorm-gateway
 ---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: aunsorm-auth-data
+  namespace: aunsorm-platform
+  labels:
+    app: aunsorm-auth-service
+    app.kubernetes.io/part-of: aunsorm
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -157,13 +210,12 @@ metadata:
     app: aunsorm-auth-service
     app.kubernetes.io/part-of: aunsorm
 spec:
-  replicas: 2
+  # The ledger of issued and revoked tokens is one SQLite file. A second replica would
+  # not see a revocation made on the first, so this service does not scale out.
+  replicas: 1
   revisionHistoryLimit: 5
   strategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxSurge: 1
-      maxUnavailable: 0
+    type: Recreate
   selector:
     matchLabels:
       app: aunsorm-auth-service
@@ -173,6 +225,13 @@ spec:
         app: aunsorm-auth-service
         app.kubernetes.io/part-of: aunsorm
     spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10002
+        fsGroup: 10002
+        seccompProfile:
+          type: RuntimeDefault
       imagePullSecrets:
         - name: aunsorm-image-pull
       containers:
@@ -182,6 +241,16 @@ spec:
           ports:
             - name: http
               containerPort: 50011
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /srv/data
+            - name: tmp
+              mountPath: /tmp
           envFrom:
             - configMapRef:
                 name: aunsorm-shared-config
@@ -206,6 +275,12 @@ spec:
             limits:
               cpu: 400m
               memory: 512Mi
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: aunsorm-auth-data
+        - name: tmp
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service
@@ -226,43 +301,6 @@ spec:
     - name: http
       port: 50011
       targetPort: http
----
-apiVersion: autoscaling/v2
-kind: HorizontalPodAutoscaler
-metadata:
-  name: aunsorm-auth-service
-  namespace: aunsorm-platform
-  labels:
-    app: aunsorm-auth-service
-    app.kubernetes.io/part-of: aunsorm
-spec:
-  scaleTargetRef:
-    apiVersion: apps/v1
-    kind: Deployment
-    name: aunsorm-auth-service
-  minReplicas: 2
-  maxReplicas: 6
-  metrics:
-    - type: Resource
-      resource:
-        name: cpu
-        target:
-          type: Utilization
-          averageUtilization: 70
----
-apiVersion: policy/v1
-kind: PodDisruptionBudget
-metadata:
-  name: aunsorm-auth-service
-  namespace: aunsorm-platform
-  labels:
-    app: aunsorm-auth-service
-    app.kubernetes.io/part-of: aunsorm
-spec:
-  minAvailable: 1
-  selector:
-    matchLabels:
-      app: aunsorm-auth-service
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -289,6 +327,13 @@ spec:
         app: aunsorm-crypto-service
         app.kubernetes.io/part-of: aunsorm
     spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10003
+        fsGroup: 10003
+        seccompProfile:
+          type: RuntimeDefault
       imagePullSecrets:
         - name: aunsorm-image-pull
       containers:
@@ -298,6 +343,16 @@ spec:
           ports:
             - name: http
               containerPort: 50012
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /srv/data
+            - name: tmp
+              mountPath: /tmp
           envFrom:
             - configMapRef:
                 name: aunsorm-shared-config
@@ -322,6 +377,11 @@ spec:
             limits:
               cpu: 400m
               memory: 512Mi
+      volumes:
+        - name: data
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service
@@ -365,6 +425,11 @@ spec:
         target:
           type: Utilization
           averageUtilization: 70
+      volumes:
+        - name: data
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget

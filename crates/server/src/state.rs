@@ -2010,7 +2010,11 @@ impl ServerState {
         let refresh_tokens = RefreshTokenStore::new(refresh_backend)?;
 
         let mdm = default_mdm_directory()?;
-        let fabric = FabricDidRegistry::poc()?;
+        let fabric = if strict {
+            FabricDidRegistry::empty()
+        } else {
+            FabricDidRegistry::poc()?
+        };
         let acme = AcmeService::new(&issuer)?;
         let oauth_clients = Arc::new(default_oauth_clients(strict));
 

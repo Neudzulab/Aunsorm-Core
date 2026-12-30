@@ -33,6 +33,15 @@ for existing changes and attributions.
   carry no `exp`. Verifiers that do not opt in behave as before.
 
 ### Changed
+- Docker builds use the stable `rust:1.100.1-bookworm` image instead of the
+  moving nightly tag, and every base image is pinned by digest. Dependabot
+  proposes updates. The Zasian stack's gateway moves from nginx 1.27 to 1.30.
+- Compose files publish their ports on `AUNSORM_PUBLISH_ADDR` (default
+  `0.0.0.0`, as before).
+- `config/kubernetes`: the services run in strict mode, without root, with a
+  read-only file system and a persistent ledger for `auth-service`, which no
+  longer scales beyond one replica because its ledger is a local file. The
+  manifest lists the secrets the services really read.
 - `aunsorm-jwt`: `JwtSigner::key_pair` returns `Option<&Ed25519KeyPair>`; `Jwk`
   gains `pub_key` (serialized as `pub`, omitted when empty); `crv` and `x` are
   omitted when empty.
@@ -59,6 +68,8 @@ for existing changes and attributions.
   raw coordinate, are created owner-only (`0600`).
 - `aunsorm-server`: a 500 response carries a fixed description; the cause is
   written to the server log only.
+- `aunsorm-server`: strict mode no longer registers the proof-of-concept
+  Fabric DID, whose key is derived from a constant in the source.
 - `aunsorm-server` ACME: at most 1 024 challenge publications of each type are
   kept in memory.
 - `scripts/strict_preflight.py` reads `AUNSORM_STRICT` the way the server does
