@@ -52,6 +52,10 @@ for existing changes and attributions.
   raw coordinate, are created owner-only (`0600`).
 - `aunsorm-server`: a 500 response carries a fixed description; the cause is
   written to the server log only.
+- `aunsorm-server` ACME: at most 1 024 challenge publications of each type are
+  kept in memory.
+- `scripts/strict_preflight.py` reads `AUNSORM_STRICT` the way the server does
+  and reports a value that would stop it from starting.
 - `apps/web`: `AunsormOAuthClient.handleCallback` throws when there is neither
   a stored state nor an override to compare the callback with.
 - `aunsorm-packet`: derived packet keys are erased on drop; `Debug` output of

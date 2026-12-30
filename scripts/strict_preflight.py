@@ -68,8 +68,12 @@ def check(env: dict[str, str]) -> int:
     report = Report()
     get = lambda key: (env.get(key) or "").strip()  # noqa: E731
 
-    if truthy(get("AUNSORM_STRICT")):
+    # Sunucu ve KMS ile aynı değerler; başka her değer açılışı yapılandırma hatasıyla durdurur.
+    strict = get("AUNSORM_STRICT").lower()
+    if strict in {"1", "true", "yes", "on"}:
         report.emit("OK", "AUNSORM_STRICT", "etkin")
+    elif strict not in {"", "0", "false", "no", "off"}:
+        report.emit("FAIL", "AUNSORM_STRICT", "değer tanınmıyor; 1/true/yes/on veya 0/false/no/off kullanın")
     else:
         report.emit("INFO", "AUNSORM_STRICT", "henüz etkin değil (kontrol yine de yapıldı)")
 

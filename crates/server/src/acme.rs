@@ -201,11 +201,7 @@ impl AcmeService {
         let mut machine = Http01StateMachine::for_token(token, account_thumbprint)?;
         let publication = machine.publication();
         let state = machine.publish();
-        self.validations
-            .lock()
-            .await
-            .http01
-            .insert(token.to_owned(), machine);
+        store_publication(&mut self.validations.lock().await.http01, token, machine);
         Ok(HttpChallengeInfo { state, publication })
     }
 
@@ -226,11 +222,7 @@ impl AcmeService {
         let mut machine = Dns01StateMachine::new(token, identifier, account_thumbprint)?;
         let publication = machine.publication();
         let state = machine.publish();
-        self.validations
-            .lock()
-            .await
-            .dns01
-            .insert(token.to_owned(), machine);
+        store_publication(&mut self.validations.lock().await.dns01, token, machine);
         Ok(DnsChallengeInfo { state, publication })
     }
 
@@ -1108,6 +1100,21 @@ impl AcmeEndpoints {
 /// istemediği için sınırsız birikim belleği tüketirdi; sınır aşılınca en eski
 /// nonce geçersiz olur ve istemci `badNonce` yanıtıyla yenisini alır.
 const MAX_OUTSTANDING_NONCES: usize = 16_384;
+
+/// Upper bound on stored challenge publications of each type.
+const MAX_CHALLENGE_PUBLICATIONS: usize = 1_024;
+
+/// Stores a publication; when the store is full, an earlier one makes room.
+///
+/// Publications only record what a client announced. Issuance does not read them.
+fn store_publication<M>(store: &mut HashMap<String, M>, token: &str, machine: M) {
+    if store.len() >= MAX_CHALLENGE_PUBLICATIONS && !store.contains_key(token) {
+        if let Some(evicted) = store.keys().next().cloned() {
+            store.remove(&evicted);
+        }
+    }
+    store.insert(token.to_owned(), machine);
+}
 
 #[derive(Debug, Default)]
 struct NonceState {
@@ -2015,9 +2022,27 @@ fn decode_base64(value: &str) -> Result<Vec<u8>, base64::DecodeError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{effective_validity, NonceState, MAX_OUTSTANDING_NONCES};
+    use super::{
+        effective_validity, store_publication, NonceState, MAX_CHALLENGE_PUBLICATIONS,
+        MAX_OUTSTANDING_NONCES,
+    };
     use aunsorm_acme::ReplayNonce;
+    use std::collections::HashMap;
     use time::{Duration, OffsetDateTime};
+
+    #[test]
+    fn stored_challenge_publications_are_bounded() {
+        let mut store = HashMap::new();
+        for index in 0..=MAX_CHALLENGE_PUBLICATIONS {
+            store_publication(&mut store, &format!("token-{index}"), index);
+        }
+        assert_eq!(store.len(), MAX_CHALLENGE_PUBLICATIONS);
+        // The newest one is always kept, and updating it evicts nothing.
+        let newest = format!("token-{MAX_CHALLENGE_PUBLICATIONS}");
+        store_publication(&mut store, &newest, 0);
+        assert_eq!(store.len(), MAX_CHALLENGE_PUBLICATIONS);
+        assert_eq!(store[&newest], 0);
+    }
 
     #[test]
     fn outstanding_nonces_are_bounded_and_the_oldest_expire_first() {
