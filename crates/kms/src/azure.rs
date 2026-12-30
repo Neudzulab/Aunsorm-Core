@@ -427,6 +427,14 @@ fn initial_public(
             ))
         })?;
         let public = decode_public_config(decoded, &key.key_id)?;
+        if let AzureSigner::Local { signing } = signer {
+            if VerifyingKey::from(signing).to_bytes() != public {
+                return Err(KmsError::Config(format!(
+                    "azure public_key for {} does not belong to its local_private_key",
+                    key.key_id
+                )));
+            }
+        }
         let kid = key.kid.clone().unwrap_or_else(|| compute_kid(&public));
         return Ok(Some(InitialPublic { value: public, kid }));
     }

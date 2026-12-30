@@ -76,7 +76,11 @@ use rcgen::{
 };
 use rsa::RsaPrivateKey;
 use time::{Duration, OffsetDateTime};
-use x509_parser::{certificate::X509Certificate, prelude::FromDer};
+use x509_parser::{
+    certificate::X509Certificate,
+    extensions::{ExtendedKeyUsage, ParsedExtension},
+    prelude::FromDer,
+};
 
 use crate::{
     build_extension_oid, calib_from_text, calibration_extension_from_parts, certificate_serial,
@@ -87,20 +91,15 @@ use crate::{
 use aunsorm_core::AunsormNativeRng;
 
 /// Key algorithm for certificate generation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum KeyAlgorithm {
     /// Ed25519 (modern, fast, recommended)
+    #[default]
     Ed25519,
     /// RSA 2048-bit (legacy compatibility)
     Rsa2048,
     /// RSA 4096-bit (maximum security)
     Rsa4096,
-}
-
-impl Default for KeyAlgorithm {
-    fn default() -> Self {
-        Self::Ed25519
-    }
 }
 
 impl KeyAlgorithm {
@@ -374,9 +373,12 @@ pub fn generate_root_ca(params: &RootCaParams<'_>) -> Result<RootCaCert, X509Err
 
 /// Issues an intermediate CA certificate signed by an existing issuer.
 ///
+/// See [`issue_intermediate_ca_with_backend`] for the limits it carries.
+///
 /// # Errors
 ///
-/// Returns `X509Error` if certificate signing fails.
+/// Returns `X509Error` if the issuer is not allowed to sign another CA or if
+/// certificate signing fails.
 pub fn issue_intermediate_ca(
     params: &IntermediateCaParams<'_>,
 ) -> Result<IntermediateCaCert, X509Error> {
@@ -386,20 +388,30 @@ pub fn issue_intermediate_ca(
 
 /// Issues an intermediate CA certificate using the provided signing backend.
 ///
+/// The certificate carries `pathLenConstraint = 0`: it signs end-entity certificates
+/// and no further CA.
+///
 /// # Errors
 ///
-/// Returns `X509Error` if certificate signing fails.
+/// Returns `X509Error` if the issuer is not allowed to sign another CA or if
+/// certificate signing fails.
 pub fn issue_intermediate_ca_with_backend(
     params: &IntermediateCaParams<'_>,
     backend: &impl CaSigningBackend,
 ) -> Result<IntermediateCaCert, X509Error> {
+    let issuer_der = parse_pem_certificate(backend.certificate_pem())?;
+    let (_, issuer_cert) = X509Certificate::from_der(&issuer_der)
+        .map_err(|err| X509Error::ChainParse(err.to_string()))?;
+    // Yeni sertifika bir ara CA olacak; imzalayan altında en az birine izin vermelidir.
+    ensure_issuer_may_sign(&issuer_cert, 1)?;
+
     let (calibration, calibration_id) = calib_from_text(params.org_salt, params.calibration_text)?;
     let base_oid =
         std::env::var("AUNSORM_OID_BASE").unwrap_or_else(|_| DEFAULT_BASE_OID.to_owned());
     let extension_oid = build_extension_oid(&base_oid, CALIBRATION_EXTENSION_ARC)?;
 
     let mut cert_params = CertificateParams::new(vec![params.common_name.to_owned()])?;
-    cert_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    cert_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     cert_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     cert_params
         .distinguished_name
@@ -603,13 +615,78 @@ fn ensure_issuer_may_sign(
     Ok(())
 }
 
+/// Denetlenmeyen bir kısıt taşıyan sertifikayı reddeder (RFC 5280 §4.2).
+///
+/// Ad kısıtları değerlendirilmez; taşıyan bir zinciri kabul etmek kısıtı yok saymak olurdu.
+fn ensure_extensions_are_understood(certificate: &X509Certificate<'_>) -> Result<(), X509Error> {
+    for extension in certificate.extensions() {
+        let understood = match extension.parsed_extension() {
+            ParsedExtension::NameConstraints(_) => false,
+            ParsedExtension::BasicConstraints(_)
+            | ParsedExtension::KeyUsage(_)
+            | ParsedExtension::ExtendedKeyUsage(_)
+            | ParsedExtension::SubjectAlternativeName(_) => true,
+            _ => !extension.critical,
+        };
+        if !understood {
+            return Err(X509Error::ChainVerification(format!(
+                "{} denetlenemeyen bir uzantı taşıyor: {}",
+                certificate.tbs_certificate.subject, extension.oid
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn extended_usage<'a>(
+    certificate: &'a X509Certificate<'_>,
+) -> Result<Option<ExtendedKeyUsage<'a>>, X509Error> {
+    certificate
+        .extended_key_usage()
+        .map(|extension| extension.map(|extension| extension.value.clone()))
+        .map_err(|err| X509Error::ChainVerification(err.to_string()))
+}
+
+/// Kullanım amacı (EKU) kısıtlı bir CA, yaprağa yalnız kendi amaçlarını verebilir.
+fn ensure_usage_is_delegated(
+    issuer: &X509Certificate<'_>,
+    leaf: &X509Certificate<'_>,
+) -> Result<(), X509Error> {
+    let Some(allowed) = extended_usage(issuer)?.filter(|allowed| !allowed.any) else {
+        return Ok(());
+    };
+    let delegated = extended_usage(leaf)?.is_some_and(|wanted| {
+        !wanted.any
+            && [
+                (wanted.server_auth, allowed.server_auth),
+                (wanted.client_auth, allowed.client_auth),
+                (wanted.code_signing, allowed.code_signing),
+                (wanted.email_protection, allowed.email_protection),
+                (wanted.time_stamping, allowed.time_stamping),
+                (wanted.ocsp_signing, allowed.ocsp_signing),
+            ]
+            .into_iter()
+            .all(|(wanted, allowed)| allowed || !wanted)
+            && wanted.other.iter().all(|oid| allowed.other.contains(oid))
+    });
+    if delegated {
+        return Ok(());
+    }
+    Err(X509Error::ChainVerification(format!(
+        "{} yaprağın kullanım amacına (EKU) izin vermiyor",
+        issuer.tbs_certificate.subject
+    )))
+}
+
 /// Verifies that the provided leaf certificate chains up to the root using the optional
 /// intermediate certificates.
 ///
 /// Every issuer in the chain must be a CA (`basicConstraints` with `CA:TRUE`, a key usage
 /// that allows `keyCertSign` when one is present, and a path length that covers the
-/// certificates below it). Revocation, name constraints and extended key usage are not
-/// evaluated; callers that need them must check separately.
+/// certificates below it). An issuer with a restricted extended key usage must cover the
+/// usages of the leaf. A chain with name constraints or another critical extension that is
+/// not evaluated here is refused. Revocation is not evaluated; callers that need it must
+/// check separately.
 ///
 /// # Errors
 ///
@@ -655,6 +732,11 @@ pub fn verify_certificate_chain(
         }
         // `index`, imzalanan sertifikanın altında kalan ara sertifika sayısıdır.
         ensure_issuer_may_sign(&issuer, index)?;
+        ensure_extensions_are_understood(&subject)?;
+        ensure_extensions_are_understood(&issuer)?;
+        let (_, leaf) = X509Certificate::from_der(&chain[0])
+            .map_err(|err| X509Error::ChainParse(err.to_string()))?;
+        ensure_usage_is_delegated(&issuer, &leaf)?;
 
         let validity = subject.validity();
         let not_before = validity.not_before.to_datetime();
@@ -883,12 +965,10 @@ mod tests {
                             has_wildcard_localhost = true;
                         }
                     }
-                    GeneralName::IPAddress(bytes) => {
-                        if bytes.len() == 4 {
-                            let ipv4 = IpAddr::from(<[u8; 4]>::try_from(&bytes[..]).expect("ipv4"));
-                            if ipv4 == IpAddr::V4(Ipv4Addr::LOCALHOST) {
-                                has_loopback_ipv4 = true;
-                            }
+                    GeneralName::IPAddress(bytes) if bytes.len() == 4 => {
+                        let ipv4 = IpAddr::from(<[u8; 4]>::try_from(&bytes[..]).expect("ipv4"));
+                        if ipv4 == IpAddr::V4(Ipv4Addr::LOCALHOST) {
+                            has_loopback_ipv4 = true;
                         }
                     }
                     _ => {}
@@ -900,7 +980,7 @@ mod tests {
             assert!(has_loopback_ipv4);
         }
 
-        assert!(!server.calibration_id.is_empty());
+        assert_ne!(server.calibration_id, "");
         assert!(server_der
             .windows(server.calibration_id.len())
             .any(|window| window == server.calibration_id.as_bytes()));
@@ -958,8 +1038,8 @@ mod tests {
                 .expect("server public");
         assert_eq!(server_public.n().bits(), expected_bits);
 
-        assert!(!root.calibration_id.is_empty());
-        assert!(!server.calibration_id.is_empty());
+        assert_ne!(root.calibration_id, "");
+        assert_ne!(server.calibration_id, "");
         assert!(server.private_key_pem.contains("BEGIN PRIVATE KEY"));
     }
 
@@ -1178,6 +1258,78 @@ mod tests {
         assert_eq!(validation.subjects.len(), 2);
     }
 
+    /// Verilen ayarlarla bir ara CA ve altında bir sunucu sertifikası üretip zinciri doğrular.
+    fn chain_through(
+        intermediate: impl FnOnce(&mut CertificateParams),
+        leaf_usage: ExtendedKeyUsagePurpose,
+    ) -> Result<ChainValidation, X509Error> {
+        let named = |name: &str| {
+            let mut params = CertificateParams::new(vec![name.to_owned()]).expect("params");
+            params.distinguished_name.push(DnType::CommonName, name);
+            params
+        };
+        let key = || KeyPair::generate_for(&rcgen::PKCS_ED25519).expect("key");
+        let (root_key, issuing_key) = (key(), key());
+
+        let mut root = named("Root");
+        root.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let root_cert = root.self_signed(&root_key).expect("root");
+        let mut issuing = named("Issuing");
+        issuing.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        intermediate(&mut issuing);
+        let issuing_cert = issuing
+            .signed_by(&issuing_key, &Issuer::from_params(&root, &root_key))
+            .expect("issuing");
+        let mut leaf = named("leaf.aunsorm.test");
+        leaf.extended_key_usages = vec![leaf_usage];
+        let leaf_cert = leaf
+            .signed_by(&key(), &Issuer::from_params(&issuing, &issuing_key))
+            .expect("leaf");
+        verify_certificate_chain(&leaf_cert.pem(), &[&issuing_cert.pem()], &root_cert.pem())
+    }
+
+    #[test]
+    fn chain_constraints_are_enforced_or_refused() {
+        use rcgen::{CustomExtension, GeneralSubtree, NameConstraints};
+        use ExtendedKeyUsagePurpose::{Any, ClientAuth, ServerAuth};
+
+        assert!(chain_through(|_| {}, ServerAuth).is_ok());
+        for (allowed, wanted, accepted) in [
+            (ServerAuth, ServerAuth, true),
+            (Any, ClientAuth, true),
+            (ServerAuth, ClientAuth, false),
+            (ServerAuth, Any, false),
+        ] {
+            let outcome = chain_through(|ca| ca.extended_key_usages = vec![allowed], wanted);
+            assert_eq!(outcome.is_ok(), accepted);
+        }
+        // Değerlendirilmeyen kısıtlar yok sayılmaz, zincir reddedilir.
+        assert!(chain_through(
+            |ca| {
+                ca.name_constraints = Some(NameConstraints {
+                    permitted_subtrees: vec![GeneralSubtree::DnsName("aunsorm.test".to_owned())],
+                    excluded_subtrees: vec![],
+                });
+            },
+            ServerAuth
+        )
+        .is_err());
+        for critical in [false, true] {
+            let outcome = chain_through(
+                |ca| {
+                    let mut unknown = CustomExtension::from_oid_content(
+                        &[1, 3, 6, 1, 4, 1, 99999, 1],
+                        vec![5, 0],
+                    );
+                    unknown.set_criticality(critical);
+                    ca.custom_extensions.push(unknown);
+                },
+                ServerAuth,
+            );
+            assert_eq!(outcome.is_ok(), !critical);
+        }
+    }
+
     #[test]
     fn issue_intermediate_ca_produces_valid_chain() {
         let root_params = RootCaParams {
@@ -1228,8 +1380,20 @@ mod tests {
             .expect("basic constraints");
         if let ParsedExtension::BasicConstraints(bc) = basic_constraints.parsed_extension() {
             assert!(bc.ca);
+            assert_eq!(bc.path_len_constraint, Some(0));
         }
-        assert!(!issuing.calibration_id.is_empty());
+        // Ara CA kendi altına başka bir CA imzalayamaz.
+        let refused = issue_intermediate_ca(&IntermediateCaParams {
+            common_name: "Nested CA",
+            issuer_cert_pem: &issuing.certificate_pem,
+            issuer_key_pem: &issuing.private_key_pem,
+            ..issuing_params
+        });
+        assert!(matches!(
+            refused.err(),
+            Some(X509Error::ChainVerification(message)) if message.contains("pathLenConstraint")
+        ));
+        assert_ne!(issuing.calibration_id, "");
         assert!(issuing_der
             .windows(issuing.calibration_id.len())
             .any(|window| window == issuing.calibration_id.as_bytes()));
@@ -1262,8 +1426,8 @@ mod tests {
         };
 
         let issuing = issue_intermediate_ca_with_backend(&issuing_params, &backend).expect("issue");
-        assert!(!issuing.certificate_pem.is_empty());
-        assert!(!issuing.private_key_pem.is_empty());
-        assert!(!issuing.calibration_id.is_empty());
+        assert_ne!(issuing.certificate_pem, "");
+        assert_ne!(issuing.private_key_pem, "");
+        assert_ne!(issuing.calibration_id, "");
     }
 }

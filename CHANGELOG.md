@@ -53,6 +53,13 @@ for existing changes and attributions.
   Ed25519 signatures are checked with strict verification and small-order
   keys are refused on JWK import; `InMemoryJtiStore` no longer scans every
   live identifier on each insert.
+- **Behaviour change** — `aunsorm-x509`: an intermediate CA is issued with
+  `pathLenConstraint = 0` and cannot sign another CA; issuing one from such a CA
+  is an error. `verify_certificate_chain` refuses chains that carry name
+  constraints or another critical extension it does not evaluate, and an issuer
+  with a restricted extended key usage must cover the usages of the leaf.
+- `aunsorm-kms`: an Azure key whose `public_key` does not belong to its
+  `local_private_key` is now a configuration error.
 - `aunsorm-kms`: `Debug` output of the configuration types no longer contains
   access tokens, the Azure `local_private_key` or the local store key.
 - `aunsorm-cli`: `--metadata-out` and `--coord-raw-out` files, which carry the
