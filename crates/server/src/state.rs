@@ -2015,7 +2015,11 @@ impl ServerState {
         } else {
             FabricDidRegistry::poc()?
         };
-        let acme = AcmeService::new(&issuer)?;
+        let acme = AcmeService::new(
+            &issuer,
+            crate::acme_ca::directory_from_env().as_deref(),
+            strict,
+        )?;
         let oauth_clients = Arc::new(default_oauth_clients(strict));
 
         let webhook_client = revocation_webhook

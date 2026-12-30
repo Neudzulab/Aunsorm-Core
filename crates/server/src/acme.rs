@@ -20,9 +20,8 @@ use pem::Pem;
 use rand_core::RngCore;
 use rcgen::string::Ia5String;
 use rcgen::{
-    BasicConstraints, CertificateParams, CertificateSigningRequestParams, DistinguishedName,
-    DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, SanType, SerialNumber,
-    PKCS_ED25519,
+    CertificateSigningRequestParams, CrlDistributionPoint, DistinguishedName, DnType,
+    ExtendedKeyUsagePurpose, IsCa, KeyUsagePurpose, SanType, SerialNumber,
 };
 use rsa::pkcs1v15::{Signature as RsaSignature, VerifyingKey as RsaVerifyingKey};
 use rsa::{BigUint, RsaPublicKey};
@@ -42,7 +41,7 @@ use x509_parser::prelude::FromDer;
 
 use aunsorm_acme::{
     AccountContact, AccountService, AcmeDirectory, AcmeDirectoryMeta, AcmeJws, ChallengeState,
-    DirectoryService, Dns01Publication, Dns01StateMachine, Dns01ValidationError,
+    DirectoryService, Dns01Publication, Dns01StateMachine, Dns01TxtRecord, Dns01ValidationError,
     Http01KeyAuthorization, Http01Publication, Http01StateMachine, Http01ValidationError,
     IdentifierKind, ManagedCertificate, NonceService, OrderIdentifier, OrderIdentifierError,
     OrderService, ReplayNonce,
@@ -50,16 +49,28 @@ use aunsorm_acme::{
 
 use thiserror::Error;
 
+use crate::acme_ca::AcmeCa;
+use crate::acme_dns::{CaaCheck, CaaRequest, DnsClient, DnsLookupError};
 use crate::acme_http01::{self, Http01FetchError};
 use crate::error::ServerError;
 
 /// Bir order'ın taşıyabileceği identifier sayısı; her biri ayrı bir doğrulama ister.
 const MAX_ORDER_IDENTIFIERS: usize = 100;
 
-/// Aynı anda yürüyebilecek HTTP-01 doğrulaması sayısı.
+/// Aynı anda yürüyebilecek doğrulama ve CAA denetimi sayısı.
 const MAX_CONCURRENT_VALIDATIONS: usize = 64;
 
 const ORDER_EXPIRATION: Duration = Duration::hours(8);
+
+/// Bir order'daki tüm adların CAA sorgularına ayrılan süre.
+const CAA_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// dns-01 kaydı görünmezse kaç kez ve hangi arayla sorulacağı.
+const DNS_ATTEMPTS: u32 = 3;
+#[cfg(not(test))]
+const DNS_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
+#[cfg(test)]
+const DNS_RETRY_DELAY: std::time::Duration = std::time::Duration::ZERO;
 
 #[derive(Debug, Error)]
 pub enum RenewalInventoryError {
@@ -74,14 +85,17 @@ pub struct AcmeService {
     nonces: Mutex<NonceState>,
     accounts: Mutex<AccountStore>,
     orders: Mutex<HashMap<String, AcmeOrder>>,
-    ca_issuer: Issuer<'static, KeyPair>,
-    ca_pem: String,
+    ca: AcmeCa,
+    /// Strict kipte kalıcı CA klasörü yoksa sertifika verilmez.
+    can_issue: bool,
+    /// CAA kayıtlarında bu CA'yı gösteren ad.
+    caa_identity: String,
+    dns: DnsClient,
     issued_certificates: Mutex<HashMap<String, StoredCertificate>>,
     next_account: AtomicU64,
     next_order: AtomicU64,
     validations: Mutex<ValidationStore>,
     validation_slots: Semaphore,
-    #[cfg_attr(test, allow(dead_code))]
     allow_private_targets: bool,
     /// Testlerde ağ yerine geçer: URL → sunulan gövde.
     #[cfg(test)]
@@ -119,7 +133,13 @@ pub struct DnsChallengeInfo {
 }
 
 impl AcmeService {
-    pub fn new(base_url: &str) -> Result<Self, ServerError> {
+    /// `ca_directory` verilmezse CA bellektedir ve yeniden başlatmada değişir; `strict`
+    /// bu durumda order kabul etmez.
+    pub fn new(
+        base_url: &str,
+        ca_directory: Option<&std::path::Path>,
+        strict: bool,
+    ) -> Result<Self, ServerError> {
         let mut base = Url::parse(base_url).map_err(|err| {
             ServerError::Configuration(format!("ACME taban URL'i geçersiz: {err}"))
         })?;
@@ -135,6 +155,14 @@ impl AcmeService {
             ServerError::Configuration(format!("ACME endpoint'leri oluşturulamadı: {err}"))
         })?;
 
+        let host = endpoints.base.host_str().unwrap_or("aunsorm.local");
+        let caa_identity = std::env::var("AUNSORM_ACME_CAA_IDENTITY")
+            .ok()
+            .map(|value| value.trim().trim_end_matches('.').to_ascii_lowercase())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| host.to_ascii_lowercase());
+        let ca = AcmeCa::open(ca_directory, host)?;
+
         let terms_url = endpoints.base.join("docs/terms-of-service").ok();
         let website_url = endpoints.base.join("docs").ok();
         let directory = AcmeDirectory {
@@ -148,13 +176,12 @@ impl AcmeService {
             meta: Some(AcmeDirectoryMeta {
                 terms_of_service: terms_url.clone(),
                 website: website_url,
-                caa_identities: vec!["aunsorm.example".to_string()],
+                caa_identities: vec![caa_identity.clone()],
                 external_account_required: false,
             }),
             additional_endpoints: BTreeMap::new(),
         };
         let terms = terms_url.map(|url| url.to_string());
-        let (ca_issuer, ca_pem) = generate_acme_ca(&endpoints.base)?;
 
         Ok(Self {
             endpoints,
@@ -163,8 +190,10 @@ impl AcmeService {
             nonces: Mutex::new(NonceState::default()),
             accounts: Mutex::new(AccountStore::default()),
             orders: Mutex::new(HashMap::new()),
-            ca_issuer,
-            ca_pem,
+            ca,
+            can_issue: ca_directory.is_some() || !strict,
+            caa_identity,
+            dns: DnsClient::default(),
             issued_certificates: Mutex::new(HashMap::new()),
             next_account: AtomicU64::new(0),
             next_order: AtomicU64::new(0),
@@ -459,16 +488,10 @@ impl AcmeService {
             }
         }
 
-        let identifiers = convert_identifiers(&identifier_payloads)?;
-        if identifiers
-            .iter()
-            .any(|identifier| identifier.value().starts_with("*."))
-        {
-            // Joker adın sahipliği yalnız dns-01 ile kanıtlanabilir (RFC 8555 §7.1.3).
-            return Err(AcmeProblem::rejected_identifier(
-                "Joker alan adları desteklenmiyor; yalnız http-01 doğrulaması yapılır",
-            ));
+        if !self.can_issue {
+            return Err(AcmeProblem::ca_unavailable());
         }
+        let identifiers = convert_identifiers(&identifier_payloads)?;
         let now = OffsetDateTime::now_utc();
         effective_validity(now, not_before, not_after)?;
         let expires = now + ORDER_EXPIRATION;
@@ -492,23 +515,12 @@ impl AcmeService {
             .to_string();
 
         let mut authorizations = Vec::with_capacity(identifiers.len());
-        for index in 0..identifiers.len() {
+        for (index, identifier) in identifiers.iter().enumerate() {
             let id = authorization_id(&order_id, index);
-            let urls = self
-                .endpoints
-                .authorization_url(&id)
-                .and_then(|url| Ok((url, self.endpoints.challenge_url(&id)?)));
-            let (url, challenge_url) = urls.map_err(|err| {
+            let authorization = self.new_authorization(&id, identifier).map_err(|err| {
                 AcmeProblem::server_internal(format!("Authorization URL'i oluşturulamadı: {err}"))
             })?;
-            authorizations.push(AcmeAuthorization {
-                url: url.to_string(),
-                challenge_url: challenge_url.to_string(),
-                token: random_challenge_token(),
-                status: AuthorizationStatus::Pending,
-                validated: None,
-                error: None,
-            });
+            authorizations.push(authorization);
         }
 
         let order = AcmeOrder {
@@ -527,6 +539,8 @@ impl AcmeService {
         let account_for_log = order.account_id.clone();
 
         let mut orders = self.orders.lock().await;
+        // Sonuçlanmadan süresi dolan order'lar birikmez.
+        orders.retain(|_, order| order.certificate.is_some() || order.expires > now);
         orders.insert(order.id.clone(), order);
         drop(orders);
 
@@ -535,6 +549,40 @@ impl AcmeService {
         Ok(NewOrderOutcome {
             response,
             location: order_url,
+        })
+    }
+
+    /// Joker ad yalnız dns-01, IP adresi yalnız http-01 ile kanıtlanır (RFC 8555 §7.1.3,
+    /// RFC 8738 §7).
+    fn new_authorization(
+        &self,
+        id: &str,
+        identifier: &OrderIdentifier,
+    ) -> Result<AcmeAuthorization, ParseError> {
+        let wildcard = is_wildcard(identifier);
+        let kinds: &[ChallengeKind] = match identifier {
+            OrderIdentifier::Ip(_) => &[ChallengeKind::Http01],
+            OrderIdentifier::Dns(_) if wildcard => &[ChallengeKind::Dns01],
+            OrderIdentifier::Dns(_) => &[ChallengeKind::Http01, ChallengeKind::Dns01],
+        };
+        let challenges = kinds
+            .iter()
+            .map(|&kind| {
+                let url = self.endpoints.challenge_url(&challenge_id(id, kind))?;
+                Ok(AcmeChallenge {
+                    kind,
+                    url: url.to_string(),
+                    token: random_challenge_token(),
+                    status: AuthorizationStatus::Pending,
+                    validated: None,
+                    error: None,
+                })
+            })
+            .collect::<Result<Vec<_>, ParseError>>()?;
+        Ok(AcmeAuthorization {
+            url: self.endpoints.authorization_url(id)?.to_string(),
+            wildcard,
+            challenges,
         })
     }
 
@@ -643,6 +691,7 @@ impl AcmeService {
             .get_by_kid(kid)
             .ok_or_else(|| AcmeProblem::unauthorized("Hesap bulunamadı"))?;
         verify_signature(&account.key, &jws)?;
+        let thumbprint = account.thumbprint.clone();
         drop(accounts);
 
         let finalize_payload = parse_finalize_payload(&jws.payload)?;
@@ -659,7 +708,7 @@ impl AcmeService {
             })?;
         let csr_identifiers = collect_csr_identifiers(&csr)?;
 
-        let (not_before, not_after, identifiers) = {
+        let (not_before, not_after, proven) = {
             let orders = self.orders.lock().await;
             let order = orders
                 .get(order_id)
@@ -678,17 +727,22 @@ impl AcmeService {
                 ));
             }
             ensure_identifiers_covered(&csr_identifiers, &order.identifiers)?;
-            (order.not_before, order.not_after, order.identifiers.clone())
+            let proven = order.proven_identifiers()?;
+            (order.not_before, order.not_after, proven)
         };
 
-        self.issue_certificate_if_needed(
-            order_id,
-            &mut signing_request,
-            &identifiers,
-            not_before,
-            not_after,
-        )
-        .await?;
+        if !self.issued_certificates.lock().await.contains_key(order_id) {
+            self.ensure_caa_permits(&proven, kid).await?;
+            let identifiers: Vec<_> = proven.into_iter().map(|(name, _)| name).collect();
+            self.issue_certificate(
+                order_id,
+                &mut signing_request,
+                &identifiers,
+                &thumbprint,
+                (not_before, not_after),
+            )
+            .await?;
+        }
 
         // Order ancak sertifika gerçekten üretildikten sonra `valid` olur.
         let mut orders = self.orders.lock().await;
@@ -758,55 +812,84 @@ impl AcmeService {
         Ok(order.authorization_response(index))
     }
 
-    /// Bir HTTP-01 challenge'ını doğrular (RFC 8555 §7.5.1 ve §8.3).
+    /// CAA kayıtları bu CA'ya izin veriyor mu (RFC 8659)? Her sertifikadan önce sorulur.
+    async fn ensure_caa_permits(
+        &self,
+        proven: &[(OrderIdentifier, ChallengeKind)],
+        account_uri: &str,
+    ) -> Result<(), AcmeProblem> {
+        let _slot = self.validation_slot()?;
+        let mut check = CaaCheck::new(&self.dns, self.allow_private_targets);
+        let all = async {
+            for (identifier, kind) in proven {
+                let OrderIdentifier::Dns(name) = identifier else {
+                    continue;
+                };
+                let request = CaaRequest {
+                    identity: &self.caa_identity,
+                    wildcard: is_wildcard(identifier),
+                    method: kind.as_str(),
+                    account_uri,
+                };
+                let domain = name.strip_prefix("*.").unwrap_or(name);
+                match check.permits(domain, request).await {
+                    Ok(true) => {}
+                    Ok(false) => return Err(AcmeProblem::caa_forbids(name)),
+                    Err(error) => return Err(AcmeProblem::caa_unknown(name, error)),
+                }
+            }
+            Ok(())
+        };
+        tokio::time::timeout(CAA_TIMEOUT, all)
+            .await
+            .unwrap_or_else(|_| Err(AcmeProblem::rate_limited("CAA sorguları zamanında bitmedi")))
+    }
+
+    fn validation_slot(&self) -> Result<tokio::sync::SemaphorePermit<'_>, AcmeProblem> {
+        self.validation_slots
+            .try_acquire()
+            .map_err(|_| AcmeProblem::rate_limited("Şu anda çok fazla doğrulama yürüyor"))
+    }
+
+    /// Bir challenge'ı doğrular (RFC 8555 §7.5.1, §8.3 ve §8.4).
     ///
     /// Doğrulama istek içinde yürür ve sonucu kesindir: başarısız olan authorization
     /// ile order'ı `invalid` olur, istemci yeni bir order açar.
     pub async fn handle_challenge(
         &self,
-        authorization_id: &str,
+        challenge_id: &str,
         jws: AcmeJws,
     ) -> Result<ChallengeOutcome, AcmeProblem> {
         let url = self
             .endpoints
-            .challenge_url(authorization_id)
+            .challenge_url(challenge_id)
             .map_err(|_| AcmeProblem::malformed("Challenge kimliği geçersiz"))?;
         let (kid, thumbprint) = self
             .authenticate_account_request(&jws, url.as_str())
             .await?;
         ensure_post_as_get_payload(&jws.payload)?;
 
+        let (authorization_id, kind) = split_challenge_id(challenge_id);
         let (identifier, token) = {
             let orders = self.orders.lock().await;
             let (order, index) = find_authorization(&orders, authorization_id, &kid)?;
             let authorization = &order.authorizations[index];
-            if authorization.status != AuthorizationStatus::Pending {
-                return Ok(authorization.challenge_outcome());
+            let challenge = authorization.challenge(kind)?;
+            // Biri sonuçlanınca authorization kesinleşir; öteki challenge denenmez.
+            if authorization.status() != AuthorizationStatus::Pending {
+                return Ok(authorization.challenge_outcome(challenge));
             }
             if OffsetDateTime::now_utc() > order.expires {
                 return Err(AcmeProblem::malformed("Order süresi doldu"));
             }
-            (
-                order.identifiers[index].clone(),
-                authorization.token.clone(),
-            )
+            (order.identifiers[index].clone(), challenge.token.clone())
         };
 
-        let expected = Http01KeyAuthorization::new(&token, &thumbprint).map_err(|err| {
-            AcmeProblem::server_internal(format!("Challenge hazırlanamadı: {err}"))
-        })?;
-        let slot = self
-            .validation_slots
-            .try_acquire()
-            .map_err(|_| AcmeProblem::rate_limited("Şu anda çok fazla doğrulama yürüyor"))?;
-        let result = self
-            .fetch_http01_page(&identifier, expected.resource_path())
-            .await
-            .and_then(|body| {
-                expected
-                    .verify_body(&body)
-                    .map_err(|_| Http01FetchError::UnexpectedContent)
-            });
+        let slot = self.validation_slot()?;
+        let result = match kind {
+            ChallengeKind::Http01 => self.prove_http01(&identifier, &token, &thumbprint).await?,
+            ChallengeKind::Dns01 => self.prove_dns01(&identifier, &token, &thumbprint).await?,
+        };
         drop(slot);
 
         let mut orders = self.orders.lock().await;
@@ -815,10 +898,58 @@ impl AcmeService {
         let order = orders
             .get_mut(order_id)
             .ok_or_else(|| AcmeProblem::unauthorized("Order bulunamadı"))?;
-        order.record_validation(index, result);
-        let outcome = order.authorizations[index].challenge_outcome();
+        order.record_validation(index, kind, result);
+        let authorization = &order.authorizations[index];
+        let outcome = authorization.challenge_outcome(authorization.challenge(kind)?);
         drop(orders);
         Ok(outcome)
+    }
+
+    async fn prove_http01(
+        &self,
+        identifier: &OrderIdentifier,
+        token: &str,
+        thumbprint: &str,
+    ) -> Result<Result<(), ChallengeError>, AcmeProblem> {
+        let expected = Http01KeyAuthorization::new(token, thumbprint).map_err(|err| {
+            AcmeProblem::server_internal(format!("Challenge hazırlanamadı: {err}"))
+        })?;
+        Ok(self
+            .fetch_http01_page(identifier, expected.resource_path())
+            .await
+            .and_then(|body| {
+                expected
+                    .verify_body(&body)
+                    .map_err(|_| Http01FetchError::UnexpectedContent)
+            })
+            .map_err(ChallengeError::Http01))
+    }
+
+    /// Yeni eklenen kayıt çözümleyiciye geç ulaşabilir; birkaç saniye arayla sorulur.
+    async fn prove_dns01(
+        &self,
+        identifier: &OrderIdentifier,
+        token: &str,
+        thumbprint: &str,
+    ) -> Result<Result<(), ChallengeError>, AcmeProblem> {
+        let expected = Dns01TxtRecord::new(token, identifier, thumbprint).map_err(|err| {
+            AcmeProblem::server_internal(format!("Challenge hazırlanamadı: {err}"))
+        })?;
+        let mut result = Err(ChallengeError::DnsRecordMissing);
+        for attempt in 0..DNS_ATTEMPTS {
+            if attempt > 0 {
+                tokio::time::sleep(DNS_RETRY_DELAY).await;
+            }
+            result = match self.dns.txt(expected.name()).await {
+                Ok(values) if values.iter().any(|value| value.trim() == expected.value()) => Ok(()),
+                Ok(_) => Err(ChallengeError::DnsRecordMissing),
+                Err(_) => Err(ChallengeError::DnsUnavailable),
+            };
+            if result.is_ok() {
+                break;
+            }
+        }
+        Ok(result)
     }
 
     #[cfg(not(test))]
@@ -849,6 +980,11 @@ impl AcmeService {
 
     /// Testlerde bir alan adının sunucusuna sayfa koyar.
     #[cfg(test)]
+    pub(crate) const fn dns(&self) -> &DnsClient {
+        &self.dns
+    }
+
+    #[cfg(test)]
     pub(crate) fn serve_http01_page(&self, url: &str, body: &str) {
         self.http01_pages
             .lock()
@@ -856,19 +992,17 @@ impl AcmeService {
             .insert(url.to_owned(), body.to_owned());
     }
 
-    async fn issue_certificate_if_needed(
+    async fn issue_certificate(
         &self,
         order_id: &str,
         csr: &mut CertificateSigningRequestParams,
         identifiers: &[OrderIdentifier],
-        not_before: Option<OffsetDateTime>,
-        not_after: Option<OffsetDateTime>,
+        account_thumbprint: &str,
+        (not_before, not_after): (Option<OffsetDateTime>, Option<OffsetDateTime>),
     ) -> Result<(), AcmeProblem> {
-        if self.issued_certificates.lock().await.contains_key(order_id) {
-            return Ok(());
-        }
-
         let (start, end) = effective_validity(OffsetDateTime::now_utc(), not_before, not_after)?;
+        // Sertifika kendisini imzalayan CA'dan uzun yaşamaz.
+        let end = end.min(self.ca.not_after());
         csr.params.not_before = start;
         csr.params.not_after = end;
 
@@ -878,7 +1012,9 @@ impl AcmeService {
         csr.params.is_ca = IsCa::ExplicitNoCa;
         csr.params.name_constraints = None;
         csr.params.custom_extensions = Vec::new();
-        csr.params.crl_distribution_points = Vec::new();
+        csr.params.crl_distribution_points = vec![CrlDistributionPoint {
+            uris: vec![self.endpoints.crl.to_string()],
+        }];
         csr.params.key_usages = vec![
             KeyUsagePurpose::DigitalSignature,
             KeyUsagePurpose::KeyEncipherment,
@@ -906,14 +1042,22 @@ impl AcmeService {
         );
         csr.params.distinguished_name = subject;
         csr.params.use_authority_key_identifier_extension = true;
-        csr.params.serial_number = Some(random_serial_number());
+        let serial = random_serial_number();
+        csr.params.serial_number = Some(serial.clone());
 
-        let leaf_certificate = csr.signed_by(&self.ca_issuer).map_err(|err| {
+        let leaf_certificate = csr.signed_by(self.ca.issuer()).map_err(|err| {
             AcmeProblem::server_internal(format!("Sertifika imzalanamadı: {err}"))
         })?;
         let leaf_der = leaf_certificate.der().to_vec();
         let leaf_pem = pem::encode(&Pem::new("CERTIFICATE", leaf_der.clone()));
-        let stored = StoredCertificate::new(leaf_pem, leaf_der, self.ca_pem.clone());
+        // Kaydı tutulamayan sertifika verilmez: sonradan iptal edilemezdi.
+        self.ca
+            .record_issued(&leaf_der, &serial, account_thumbprint, end)
+            .map_err(|err| {
+                AcmeProblem::server_internal(format!("Sertifika kaydedilemedi: {err}"))
+            })?;
+        let ca_pem = self.ca.certificate_pem().to_owned();
+        let stored = StoredCertificate::new(leaf_pem, leaf_der, ca_pem);
         let mut issued = self.issued_certificates.lock().await;
         if issued.contains_key(order_id) {
             return Ok(());
@@ -1029,7 +1173,7 @@ impl AcmeService {
         let account = accounts_guard
             .get_by_kid(&kid)
             .ok_or_else(AcmeProblem::account_does_not_exist)?;
-        let account_id = account.location.clone();
+        let thumbprint = account.thumbprint.clone();
         let key = account.key.clone();
         drop(accounts_guard);
 
@@ -1044,38 +1188,53 @@ impl AcmeService {
             AcmeProblem::malformed("certificate değeri base64url olarak çözülemedi")
         })?;
 
-        let orders_guard = self.orders.lock().await;
-        let mut issued_guard = self.issued_certificates.lock().await;
-        let (order_id_key, stored) = issued_guard
-            .iter_mut()
-            .find(|(_, cert)| cert.matches_der(&certificate_der))
-            .ok_or_else(|| {
-                AcmeProblem::malformed("Sertifika mevcut ACME order kayıtlarıyla eşleşmedi")
-            })?;
-        let order = orders_guard
-            .get(order_id_key)
-            .ok_or_else(|| AcmeProblem::server_internal("Order kaydı bulunamadı"))?;
-        if order.account_id != account_id {
+        // Kayıt CA ile birlikte kalıcıdır; hesap da anahtarının izinden tanınır. Böylece
+        // yeniden başlatmadan önce verilen sertifika da iptal edilebilir.
+        let registry_error = |err: ServerError| {
+            AcmeProblem::server_internal(format!("Sertifika kaydına ulaşılamadı: {err}"))
+        };
+        let record = self
+            .ca
+            .find(&certificate_der)
+            .map_err(registry_error)?
+            .ok_or_else(|| AcmeProblem::malformed("Bu sertifikayı bu CA vermedi"))?;
+        if record.account_thumbprint != thumbprint {
             return Err(AcmeProblem::unauthorized(
                 "Sertifika belirtilen hesapla ilişkili değil",
             ));
         }
-        if stored.is_revoked() {
+        let revoked_at = OffsetDateTime::now_utc();
+        if record.revoked
+            || !self
+                .ca
+                .revoke(&certificate_der, revoked_at, payload.reason)
+                .map_err(registry_error)?
+        {
             return Err(AcmeProblem::already_revoked(
                 "Sertifika daha önce iptal edildi",
             ));
         }
-        let record = stored.set_revoked(payload.reason);
-        let order_id = order_id_key.clone();
-        drop(issued_guard);
-        drop(orders_guard);
+        if let Some(stored) = self
+            .issued_certificates
+            .lock()
+            .await
+            .values_mut()
+            .find(|stored| stored.matches_der(&certificate_der))
+        {
+            stored.revoked = true;
+        }
 
-        info!(%kid, order_id = %order_id, reason = ?record.reason, "ACME sertifika iptal edildi");
+        info!(%kid, reason = ?payload.reason, "ACME sertifika iptal edildi");
 
         Ok(RevokeCertOutcome {
-            revoked_at: record.revoked_at,
-            reason: record.reason,
+            revoked_at,
+            reason: payload.reason,
         })
+    }
+
+    /// İmzalı iptal listesi; sertifikalar bu adresi taşır.
+    pub fn revocation_list(&self) -> Result<Vec<u8>, ServerError> {
+        self.ca.revocation_list(OffsetDateTime::now_utc())
     }
 
     #[must_use]
@@ -1191,41 +1350,6 @@ impl OrderService for AcmeService {
     }
 }
 
-fn generate_acme_ca(base: &Url) -> Result<(Issuer<'static, KeyPair>, String), ServerError> {
-    let host = base
-        .host_str()
-        .map_or_else(|| "aunsorm.local".to_owned(), ToOwned::to_owned);
-    let mut params = CertificateParams::new(Vec::<String>::new()).map_err(|err| {
-        ServerError::Configuration(format!("ACME CA parametreleri oluşturulamadı: {err}"))
-    })?;
-    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-    params.extended_key_usages.clear();
-    params.subject_alt_names.clear();
-    let now = OffsetDateTime::now_utc();
-    params.not_before = now - Duration::days(1);
-    params.not_after = now + Duration::days(365 * 5);
-    params.serial_number = Some(random_serial_number());
-    params
-        .distinguished_name
-        .push(DnType::OrganizationName, "Aunsorm Security Platform");
-    params.distinguished_name.push(
-        DnType::CommonName,
-        format!("Aunsorm ACME Issuing CA ({host})"),
-    );
-
-    let key_pair = KeyPair::generate_for(&PKCS_ED25519).map_err(|err| {
-        ServerError::Configuration(format!("ACME CA anahtarı üretilemedi: {err}"))
-    })?;
-    let certificate = params
-        .clone()
-        .self_signed(&key_pair)
-        .map_err(|err| ServerError::Configuration(format!("ACME CA oluşturulamadı: {err}")))?;
-    let pem = certificate.pem();
-    let issuer = Issuer::new(params, key_pair);
-    Ok((issuer, pem))
-}
-
 #[derive(Debug, Clone)]
 struct AcmeEndpoints {
     base: Url,
@@ -1240,6 +1364,7 @@ struct AcmeEndpoints {
     authz_base: Url,
     challenge_base: Url,
     certificate_base: Url,
+    crl: Url,
 }
 
 impl AcmeEndpoints {
@@ -1257,6 +1382,7 @@ impl AcmeEndpoints {
             authz_base: base.join("acme/authz/")?,
             challenge_base: base.join("acme/challenge/")?,
             certificate_base: base.join("acme/cert/")?,
+            crl: base.join("acme/crl")?,
         })
     }
 
@@ -1418,21 +1544,56 @@ impl AuthorizationStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChallengeKind {
+    Http01,
+    Dns01,
+}
+
+impl ChallengeKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Http01 => "http-01",
+            Self::Dns01 => "dns-01",
+        }
+    }
+}
+
+/// Kanıtın kabul edilmeme nedeni.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ChallengeError {
+    Http01(Http01FetchError),
+    DnsUnavailable,
+    DnsRecordMissing,
+}
+
+impl fmt::Display for ChallengeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Http01(error) => error.fmt(f),
+            Self::DnsUnavailable => f.write_str("alan adının DNS sunucusu yanıt vermedi"),
+            Self::DnsRecordMissing => {
+                f.write_str("_acme-challenge TXT kaydında beklenen değer bulunamadı")
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
-struct AcmeAuthorization {
+struct AcmeChallenge {
+    kind: ChallengeKind,
     url: String,
-    challenge_url: String,
     token: String,
     status: AuthorizationStatus,
     validated: Option<OffsetDateTime>,
-    error: Option<Http01FetchError>,
+    error: Option<ChallengeError>,
 }
 
-impl AcmeAuthorization {
-    fn challenge_response(&self) -> ChallengeResponse {
+impl AcmeChallenge {
+    fn response(&self) -> ChallengeResponse {
         ChallengeResponse {
-            ty: "http-01",
-            url: self.challenge_url.clone(),
+            ty: self.kind.as_str(),
+            url: self.url.clone(),
             status: self.status.as_str(),
             token: self.token.clone(),
             validated: self.validated,
@@ -1442,13 +1603,64 @@ impl AcmeAuthorization {
                 .map(|error| AcmeProblem::validation_failed(error).body()),
         }
     }
+}
 
-    fn challenge_outcome(&self) -> ChallengeOutcome {
+#[derive(Debug)]
+struct AcmeAuthorization {
+    url: String,
+    wildcard: bool,
+    challenges: Vec<AcmeChallenge>,
+}
+
+impl AcmeAuthorization {
+    /// Sonuçlanan ilk challenge authorization'ın durumunu belirler.
+    fn status(&self) -> AuthorizationStatus {
+        self.challenges
+            .iter()
+            .map(|challenge| challenge.status)
+            .find(|status| *status != AuthorizationStatus::Pending)
+            .unwrap_or(AuthorizationStatus::Pending)
+    }
+
+    fn proven_by(&self) -> Option<ChallengeKind> {
+        self.challenges
+            .iter()
+            .find(|challenge| challenge.status == AuthorizationStatus::Valid)
+            .map(|challenge| challenge.kind)
+    }
+
+    fn challenge(&self, kind: ChallengeKind) -> Result<&AcmeChallenge, AcmeProblem> {
+        self.challenges
+            .iter()
+            .find(|challenge| challenge.kind == kind)
+            .ok_or_else(|| AcmeProblem::unauthorized("Challenge bulunamadı"))
+    }
+
+    fn challenge_outcome(&self, challenge: &AcmeChallenge) -> ChallengeOutcome {
         ChallengeOutcome {
-            response: self.challenge_response(),
+            response: challenge.response(),
             authorization_url: self.url.clone(),
         }
     }
+}
+
+fn is_wildcard(identifier: &OrderIdentifier) -> bool {
+    matches!(identifier, OrderIdentifier::Dns(name) if name.starts_with("*."))
+}
+
+const DNS_CHALLENGE_SUFFIX: &str = "-dns";
+
+/// http-01 challenge'ı authorization'ın kimliğini taşır, dns-01 bir sonek ekler.
+fn challenge_id(authorization_id: &str, kind: ChallengeKind) -> String {
+    match kind {
+        ChallengeKind::Http01 => authorization_id.to_owned(),
+        ChallengeKind::Dns01 => format!("{authorization_id}{DNS_CHALLENGE_SUFFIX}"),
+    }
+}
+
+fn split_challenge_id(id: &str) -> (&str, ChallengeKind) {
+    id.strip_suffix(DNS_CHALLENGE_SUFFIX)
+        .map_or((id, ChallengeKind::Http01), |id| (id, ChallengeKind::Dns01))
 }
 
 fn authorization_id(order_id: &str, index: usize) -> String {
@@ -1481,20 +1693,32 @@ fn random_challenge_token() -> String {
 
 impl AcmeOrder {
     /// Bir doğrulamanın sonucunu işler. Kesinleşmiş bir authorization değişmez.
-    fn record_validation(&mut self, index: usize, result: Result<(), Http01FetchError>) {
+    fn record_validation(
+        &mut self,
+        index: usize,
+        kind: ChallengeKind,
+        result: Result<(), ChallengeError>,
+    ) {
         let authorization = &mut self.authorizations[index];
-        if authorization.status != AuthorizationStatus::Pending {
+        if authorization.status() != AuthorizationStatus::Pending {
             return;
         }
+        let Some(challenge) = authorization
+            .challenges
+            .iter_mut()
+            .find(|challenge| challenge.kind == kind)
+        else {
+            return;
+        };
         match result {
             Ok(()) => {
-                authorization.status = AuthorizationStatus::Valid;
-                authorization.validated = Some(OffsetDateTime::now_utc());
+                challenge.status = AuthorizationStatus::Valid;
+                challenge.validated = Some(OffsetDateTime::now_utc());
             }
             Err(error) => {
-                warn!(order_id = %self.id, index, %error, "ACME http-01 doğrulaması başarısız");
-                authorization.status = AuthorizationStatus::Invalid;
-                authorization.error = Some(error);
+                warn!(order_id = %self.id, index, method = kind.as_str(), %error, "ACME doğrulaması başarısız");
+                challenge.status = AuthorizationStatus::Invalid;
+                challenge.error = Some(error);
                 self.status = OrderStatus::Invalid;
             }
         }
@@ -1502,19 +1726,43 @@ impl AcmeOrder {
             && self
                 .authorizations
                 .iter()
-                .all(|entry| entry.status == AuthorizationStatus::Valid)
+                .all(|entry| entry.status() == AuthorizationStatus::Valid)
         {
             self.status = OrderStatus::Ready;
         }
     }
 
+    /// Order'ın adları ve her birinin hangi yöntemle kanıtlandığı.
+    fn proven_identifiers(&self) -> Result<Vec<(OrderIdentifier, ChallengeKind)>, AcmeProblem> {
+        self.identifiers
+            .iter()
+            .zip(&self.authorizations)
+            .map(|(identifier, authorization)| {
+                let kind = authorization.proven_by().ok_or_else(|| {
+                    AcmeProblem::order_not_ready("Tüm identifier'lar doğrulanmadı")
+                })?;
+                Ok((identifier.clone(), kind))
+            })
+            .collect()
+    }
+
     fn authorization_response(&self, index: usize) -> AuthorizationResponse {
         let authorization = &self.authorizations[index];
+        let mut identifier = OrderIdentifierBody::from_identifier(&self.identifiers[index]);
+        if authorization.wildcard {
+            // RFC 8555 §7.1.4: joker işareti addan çıkar, `wildcard` alanında bildirilir.
+            identifier.value = identifier.value.trim_start_matches("*.").to_owned();
+        }
         AuthorizationResponse {
-            identifier: OrderIdentifierBody::from_identifier(&self.identifiers[index]),
-            status: authorization.status.as_str(),
+            identifier,
+            status: authorization.status().as_str(),
             expires: self.expires,
-            challenges: vec![authorization.challenge_response()],
+            challenges: authorization
+                .challenges
+                .iter()
+                .map(AcmeChallenge::response)
+                .collect(),
+            wildcard: authorization.wildcard,
         }
     }
 
@@ -1545,7 +1793,7 @@ struct StoredCertificate {
     leaf_pem: String,
     leaf_der: Vec<u8>,
     issuer_chain: Vec<String>,
-    revocation: Option<RevocationRecord>,
+    revoked: bool,
 }
 
 impl StoredCertificate {
@@ -1554,7 +1802,7 @@ impl StoredCertificate {
             leaf_pem,
             leaf_der,
             issuer_chain: vec![issuer_pem],
-            revocation: None,
+            revoked: false,
         }
     }
 
@@ -1577,23 +1825,8 @@ impl StoredCertificate {
     }
 
     const fn is_revoked(&self) -> bool {
-        self.revocation.is_some()
+        self.revoked
     }
-
-    fn set_revoked(&mut self, reason: Option<u8>) -> RevocationRecord {
-        let record = RevocationRecord {
-            revoked_at: OffsetDateTime::now_utc(),
-            reason,
-        };
-        self.revocation = Some(record);
-        record
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct RevocationRecord {
-    revoked_at: OffsetDateTime,
-    reason: Option<u8>,
 }
 
 fn append_pem_block(target: &mut String, pem: &str) {
@@ -1603,7 +1836,7 @@ fn append_pem_block(target: &mut String, pem: &str) {
     }
 }
 
-fn random_serial_number() -> SerialNumber {
+pub(crate) fn random_serial_number() -> SerialNumber {
     let mut bytes = [0_u8; 16];
     let mut rng = AunsormNativeRng::new();
     rng.fill_bytes(&mut bytes);
@@ -1731,6 +1964,8 @@ pub struct AuthorizationResponse {
     #[serde(with = "time::serde::rfc3339")]
     expires: OffsetDateTime,
     challenges: Vec<ChallengeResponse>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    wildcard: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -1902,14 +2137,6 @@ impl AcmeProblem {
         )
     }
 
-    fn rejected_identifier(detail: impl Into<String>) -> Self {
-        Self::new(
-            StatusCode::BAD_REQUEST,
-            "urn:ietf:params:acme:error:rejectedIdentifier",
-            detail,
-        )
-    }
-
     fn rate_limited(detail: impl Into<String>) -> Self {
         Self::new(
             StatusCode::TOO_MANY_REQUESTS,
@@ -1918,11 +2145,41 @@ impl AcmeProblem {
         )
     }
 
-    fn validation_failed(error: &Http01FetchError) -> Self {
+    fn ca_unavailable() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "urn:ietf:params:acme:error:serverInternal",
+            "Bu sunucuda kalıcı CA kurulu değil (AUNSORM_ACME_CA_DIR); sertifika verilmiyor",
+        )
+    }
+
+    fn caa_forbids(name: &str) -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "urn:ietf:params:acme:error:caa",
+            format!("{name} için CAA kayıtları bu CA'ya izin vermiyor"),
+        )
+    }
+
+    fn caa_unknown(name: &str, error: DnsLookupError) -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "urn:ietf:params:acme:error:caa",
+            format!("{name} için CAA kayıtları okunamadı: {error}"),
+        )
+    }
+
+    fn validation_failed(error: &ChallengeError) -> Self {
         let problem_type = match error {
-            Http01FetchError::Refused(_) => "urn:ietf:params:acme:error:rejectedIdentifier",
-            Http01FetchError::Unreachable => "urn:ietf:params:acme:error:connection",
-            Http01FetchError::UnexpectedContent => "urn:ietf:params:acme:error:incorrectResponse",
+            ChallengeError::Http01(Http01FetchError::Refused(_)) => {
+                "urn:ietf:params:acme:error:rejectedIdentifier"
+            }
+            ChallengeError::Http01(Http01FetchError::Unreachable) => {
+                "urn:ietf:params:acme:error:connection"
+            }
+            ChallengeError::Http01(Http01FetchError::UnexpectedContent)
+            | ChallengeError::DnsRecordMissing => "urn:ietf:params:acme:error:incorrectResponse",
+            ChallengeError::DnsUnavailable => "urn:ietf:params:acme:error:dns",
         };
         Self::new(StatusCode::FORBIDDEN, problem_type, error.to_string())
     }

@@ -118,6 +118,9 @@ services:
       dockerfile: docker/Dockerfile.acme
     env_file:
       - .env
+    environment:
+      # The CA key, its certificate and the issuance record stay on the volume.
+      AUNSORM_ACME_CA_DIR: /srv/data/acme-ca
     ports:
       - "${AUNSORM_PUBLISH_ADDR:-0.0.0.0}:50017:50017"
     volumes:
