@@ -963,7 +963,7 @@ impl AcmeService {
     }
 
     #[cfg(test)]
-    #[allow(clippy::unused_async)]
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     async fn fetch_http01_page(
         &self,
         identifier: &OrderIdentifier,

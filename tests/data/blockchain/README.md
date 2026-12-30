@@ -10,10 +10,6 @@ kümelerini içerir.
 - **Format:** JSON dosyaları UTF-8 kodlamalıdır ve her kayıt, sahte fakat
   üretim benzeri değerler içerir.
 
-Her veri kümesinin yanındaki `.md` dosyası, fixture'ın nasıl üretildiğini,
-hangi güvenlik kontrolünü hedeflediğini ve beklenen doğrulama metriklerini
-açıklar.
-
 ## Veri Kümeleri
 - `fabric_to_quorum_transfers.json`: Fabric → Quorum köprüsü için hash kilidi ve
   Travel Rule kontrolleri.
@@ -25,4 +21,4 @@ açıklar.
 - `retention_sync_status.json`: Drift tespiti sırasında alarm durumunu
   gösteren zaman damgalı `RetentionSync` çıktısı.
 - `retention_sync_reconcile.json`: Uzlaştırma koşusunun alarmı nasıl kapattığını
-  gösteren üç aşamalı senaryo (bkz. `retention_sync_reconcile.md`).
+  gösteren üç aşamalı senaryo.

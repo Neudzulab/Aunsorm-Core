@@ -363,6 +363,33 @@ fn azure_local_fallback_uses_private_key() {
 
 #[cfg(feature = "kms-azure")]
 #[test]
+fn azure_local_key_must_match_the_configured_public_key() {
+    let public_of =
+        |seed: [u8; 32]| STANDARD.encode(VerifyingKey::from(&SigningKey::from_bytes(&seed)));
+    for (public, accepted) in [([9u8; 32], true), ([10u8; 32], false)] {
+        let mut config = empty_config();
+        config.azure = Some(AzureBackendConfig {
+            base_url: "https://example.com".into(),
+            access_token: None,
+            max_retries: 1,
+            retry_backoff_ms: 1,
+            keys: vec![AzureKeyConfig {
+                key_id: "azure-local".into(),
+                resource: Some("keys/local/1".into()),
+                key_name: None,
+                key_version: None,
+                public_key: Some(public_of(public)),
+                kid: None,
+                local_private_key: Some(STANDARD.encode([9u8; 32])),
+            }],
+        });
+        let outcome = KmsClient::from_config(config);
+        assert_eq!(outcome.is_ok(), accepted);
+    }
+}
+
+#[cfg(feature = "kms-azure")]
+#[test]
 fn azure_missing_public_strict_fails() {
     let private_b64 = STANDARD.encode([11u8; 32]);
     let azure_config = AzureBackendConfig {

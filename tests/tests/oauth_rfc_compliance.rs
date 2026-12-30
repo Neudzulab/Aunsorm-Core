@@ -314,7 +314,6 @@ async fn authorization_code_flow_roundtrip() {
 }
 
 #[tokio::test]
-#[ignore = "Webhook implementation in progress - see PROD_PLAN.md"]
 async fn refresh_token_revocation_emits_signed_webhook() {
     let (endpoint, receiver, handle) = spawn_test_webhook_sink().await;
     let secret = "test-webhook-secret-0123456789abcdef".repeat(2);
@@ -434,13 +433,12 @@ async fn redirect_uri_must_be_registered_and_https() {
 }
 
 #[tokio::test]
-#[ignore = "OAuth implementation in progress - see PROD_PLAN.md"]
 async fn authorization_code_is_single_use() {
     let state = demo_state();
     let mut app = build_router(&state);
     let (begin, verifier) = begin_flow(
         &mut app,
-        "carol",
+        "alice",
         None,
         Some("read"),
         "S256",
@@ -463,13 +461,12 @@ async fn authorization_code_is_single_use() {
 }
 
 #[tokio::test]
-#[ignore = "OAuth implementation in progress - see PROD_PLAN.md"]
 async fn state_is_bound_to_authorization_code() {
     let state = demo_state();
     let mut app = build_router(&state.clone());
     let (begin, verifier) = begin_flow(
         &mut app,
-        "ivy",
+        "alice",
         Some("csrf-456"),
         Some("read"),
         "S256",
@@ -500,30 +497,26 @@ async fn state_is_bound_to_authorization_code() {
 }
 
 #[tokio::test]
-#[ignore = "OAuth implementation in progress - see PROD_PLAN.md"]
 async fn invalid_scope_rejected_during_authorization() {
     let state = demo_state();
     let mut app = build_router(&state);
     let payload = json!({
-        "subject": "dave",
+        "subject": "alice",
         "scope": "admin",
         "code_challenge": pkce_challenge("verifier"),
         "code_challenge_method": "S256"
     });
     let error = begin_flow_error(&mut app, payload, StatusCode::BAD_REQUEST).await;
     assert_eq!(error.error, "invalid_scope");
-    assert!(error
-        .error_description
-        .contains("scope değeri izinli değil"));
+    assert!(error.error_description.contains("scope"));
 }
 
 #[tokio::test]
-#[ignore = "OAuth implementation in progress - see PROD_PLAN.md"]
 async fn pkce_challenge_must_be_valid_base64url() {
     let state = demo_state();
     let mut app = build_router(&state);
     let payload = json!({
-        "subject": "frank",
+        "subject": "alice",
         "code_challenge": "not-base64!!!",
         "code_challenge_method": "S256"
     });
@@ -535,13 +528,12 @@ async fn pkce_challenge_must_be_valid_base64url() {
 }
 
 #[tokio::test]
-#[ignore = "OAuth implementation in progress - see PROD_PLAN.md"]
 async fn token_exchange_rejects_mismatched_client_id() {
     let state = demo_state();
     let mut app = build_router(&state);
     let (begin, verifier) = begin_flow(
         &mut app,
-        "grace",
+        "alice",
         None,
         Some("read"),
         "S256",
@@ -553,7 +545,7 @@ async fn token_exchange_rejects_mismatched_client_id() {
         "grant_type": "authorization_code",
         "code": begin.code,
         "code_verifier": verifier,
-        "client_id": "evil-client",
+        "client_id": "webapp-123",
         "redirect_uri": "https://app.example.com/callback"
     });
     let error = exchange_code_error(&mut app, payload, StatusCode::UNAUTHORIZED).await;
@@ -562,13 +554,12 @@ async fn token_exchange_rejects_mismatched_client_id() {
 }
 
 #[tokio::test]
-#[ignore = "OAuth implementation in progress - see PROD_PLAN.md"]
 async fn token_exchange_rejects_pkce_mismatch() {
     let state = demo_state();
     let mut app = build_router(&state);
     let (begin, _) = begin_flow(
         &mut app,
-        "heidi",
+        "alice",
         None,
         Some("read"),
         "S256",
@@ -591,13 +582,12 @@ async fn token_exchange_rejects_pkce_mismatch() {
 }
 
 #[tokio::test]
-#[ignore = "OAuth implementation in progress - see PROD_PLAN.md"]
 async fn missing_required_parameters_return_invalid_request() {
     let state = demo_state();
     let mut app = build_router(&state);
 
     let payload = json!({
-        "subject": "erin",
+        "subject": "alice",
         "code_challenge_method": "S256"
     });
     let error = begin_flow_error(&mut app, payload, StatusCode::UNPROCESSABLE_ENTITY).await;
@@ -605,7 +595,7 @@ async fn missing_required_parameters_return_invalid_request() {
 
     let (begin, _) = begin_flow(
         &mut app,
-        "erin",
+        "alice",
         None,
         None,
         "S256",

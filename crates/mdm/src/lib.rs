@@ -27,7 +27,7 @@ pub enum DevicePlatform {
 
 impl DevicePlatform {
     #[must_use]
-    pub fn as_str(&self) -> &str {
+    pub const fn as_str(&self) -> &str {
         match self {
             Self::Ios => "ios",
             Self::Android => "android",
@@ -401,8 +401,7 @@ impl MdmDirectory {
 
 fn system_time_to_unix(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0)
+        .map_or(0, |duration| duration.as_secs())
 }
 
 #[cfg(test)]

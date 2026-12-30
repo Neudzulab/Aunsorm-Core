@@ -16,10 +16,10 @@ pub fn create_aunsorm_rng() -> AunsormNativeRng {
 use std::fmt;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use once_cell::sync::Lazy;
 use rand_core::RngCore;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -42,7 +42,7 @@ const TIMESTAMP_LEN: usize = 8;
 const COUNTER_LEN: usize = 8;
 const PAYLOAD_LEN: usize = FINGERPRINT_LEN + ENTROPY_LEN + TIMESTAMP_LEN + COUNTER_LEN;
 
-static PROCESS_ENTROPY: Lazy<[u8; ENTROPY_LEN]> = Lazy::new(|| {
+static PROCESS_ENTROPY: LazyLock<[u8; ENTROPY_LEN]> = LazyLock::new(|| {
     let mut rng = create_aunsorm_rng();
     let mut entropy = [0_u8; ENTROPY_LEN];
     rng.fill_bytes(&mut entropy);
@@ -586,18 +586,16 @@ mod tests {
     };
     use base64::Engine;
     use sha2::{Digest, Sha256};
-    use std::sync::Mutex;
+    use std::sync::{LazyLock, Mutex};
 
     #[cfg(feature = "serde")]
     use super::HeadStampedId;
-
-    use once_cell::sync::Lazy;
 
     const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
     const FALLBACK_HEAD: &str = "abcdef1234567890abcdef1234567890abcdef12";
     const PRIMARY_HEAD: &str = "11223344556677889900aabbccddeeff00112233";
 
-    static ENV_GUARD: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+    static ENV_GUARD: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
     #[test]
     fn generates_unique_ids() {

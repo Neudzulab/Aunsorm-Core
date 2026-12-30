@@ -357,18 +357,13 @@ struct PqChecklistArgs {
     format: ReportFormat,
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+#[derive(Default, Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
 enum PqStatusFormat {
     /// Metin tabanlı çıktı
+    #[default]
     Text,
     /// JSON çıktısı
     Json,
-}
-
-impl Default for PqStatusFormat {
-    fn default() -> Self {
-        Self::Text
-    }
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
@@ -391,18 +386,13 @@ impl SignatureAlgorithmArg {
     }
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+#[derive(Default, Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
 enum ReportFormat {
     /// JSON çıktısı
+    #[default]
     Json,
     /// Metin tabanlı çıktı
     Text,
-}
-
-impl Default for ReportFormat {
-    fn default() -> Self {
-        Self::Json
-    }
 }
 
 #[derive(Subcommand)]
@@ -1080,18 +1070,13 @@ struct JwtVerifyArgs {
     sqlite_store: Option<PathBuf>,
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+#[derive(Default, Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
 enum JwtVerifyFormat {
     /// JSON çıktısı
+    #[default]
     Json,
     /// Metin tabanlı çıktı
     Text,
-}
-
-impl Default for JwtVerifyFormat {
-    fn default() -> Self {
-        Self::Json
-    }
 }
 
 #[derive(Args)]
@@ -1311,9 +1296,10 @@ struct CaIssueReport {
     bundle_path: Option<String>,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Default, Clone, Copy, ValueEnum)]
 enum KeyAlgorithmArg {
     /// Ed25519 (modern, fast, recommended)
+    #[default]
     Ed25519,
     /// RSA 2048-bit (legacy compatibility)
     Rsa2048,
@@ -1329,12 +1315,6 @@ impl KeyAlgorithmArg {
             Self::Rsa2048 => KeyAlgorithm::Rsa2048,
             Self::Rsa4096 => KeyAlgorithm::Rsa4096,
         }
-    }
-}
-
-impl Default for KeyAlgorithmArg {
-    fn default() -> Self {
-        Self::Ed25519
     }
 }
 
@@ -5253,8 +5233,7 @@ fn audience_to_string(audience: Option<&Audience>) -> String {
 
 fn system_time_to_unix_seconds(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0)
+        .map_or(0, |duration| duration.as_secs())
 }
 
 #[cfg(test)]
@@ -5956,7 +5935,7 @@ mod tests {
         assert!(report.readiness.kem_ready);
         assert!(report.readiness.signature_ready);
         assert!(report.readiness.strict_compliant);
-        assert!(report.warnings.is_empty());
+        assert_eq!(report.warnings, Vec::<String>::new());
         assert!(report
             .kem
             .iter()

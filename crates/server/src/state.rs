@@ -798,30 +798,29 @@ fn default_oauth_clients(strict: bool) -> HashMap<String, OAuthClient> {
     // AUNSORM_TAKEMDM_CLIENT_SECRET tanımlıysa istemci gizli anahtarlıdır ve
     // client_credentials kullanabilir. Tanımsızsa public kalır: yalnız PKCE'li
     // authorization_code akışı çalışır, client_credentials reddedilir.
-    let takemdm_client = match std::env::var("AUNSORM_TAKEMDM_CLIENT_SECRET")
+    let takemdm_client = if let Some(secret) = std::env::var("AUNSORM_TAKEMDM_CLIENT_SECRET")
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
     {
-        Some(secret) => OAuthClient::new_with_secret(
+        OAuthClient::new_with_secret(
             takemdm_redirects,
             takemdm_scopes,
             DEFAULT_SERVICE_ROLE,
             takemdm_roles,
             &secret,
-        ),
-        None => {
-            tracing::warn!(
-                client_id = %takemdm_client_id,
-                "AUNSORM_TAKEMDM_CLIENT_SECRET tanımsız: istemci client_credentials kullanamaz"
-            );
-            OAuthClient::new(
-                takemdm_redirects,
-                takemdm_scopes,
-                DEFAULT_SERVICE_ROLE,
-                takemdm_roles,
-            )
-        }
+        )
+    } else {
+        tracing::warn!(
+            client_id = %takemdm_client_id,
+            "AUNSORM_TAKEMDM_CLIENT_SECRET tanımsız: istemci client_credentials kullanamaz"
+        );
+        OAuthClient::new(
+            takemdm_redirects,
+            takemdm_scopes,
+            DEFAULT_SERVICE_ROLE,
+            takemdm_roles,
+        )
     };
     clients.insert(takemdm_client_id, takemdm_client);
     clients
@@ -2399,8 +2398,7 @@ impl ServerState {
     fn attestation_age_ms(unix_ms: u64) -> u128 {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_millis())
-            .unwrap_or(0);
+            .map_or(0, |duration| duration.as_millis());
         now_ms.saturating_sub(u128::from(unix_ms))
     }
 
@@ -2754,7 +2752,7 @@ impl ServerState {
         let mut selected = 0_u64;
         let mut found_mask = 0_u64; // 0 -> bulunmadı, 1 -> bulundu
 
-        for chunk in entropy.chunks_exact(8) {
+        for chunk in entropy.as_chunks::<8>().0 {
             let mut buf = [0_u8; 8];
             buf.copy_from_slice(chunk);
             let candidate = u128::from(u64::from_be_bytes(buf));

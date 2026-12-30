@@ -513,7 +513,7 @@ impl QuicDatagramV1 {
         plaintext_fragment_bytes: usize,
     ) -> Result<Vec<Self>, DatagramError> {
         if !(8..=MAX_AUDIO_FRAGMENT_BYTES).contains(&plaintext_fragment_bytes)
-            || plaintext_fragment_bytes % 2 != 0
+            || !plaintext_fragment_bytes.is_multiple_of(2)
         {
             return Err(DatagramError::Deserialization(
                 "plaintext fragment budget must be even and in 8..=960 bytes".to_owned(),

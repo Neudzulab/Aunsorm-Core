@@ -524,7 +524,7 @@ async fn acme_directory_and_order_flow() {
         .to_str()
         .expect("nonce str")
         .to_owned();
-    assert!(!account_nonce.is_empty());
+    assert_ne!(account_nonce, "");
     let location = response
         .headers()
         .get(header::LOCATION)
@@ -575,7 +575,7 @@ async fn acme_directory_and_order_flow() {
         .expect("account status nonce header")
         .to_str()
         .expect("nonce str");
-    assert!(!account_status_nonce.is_empty());
+    assert_ne!(account_status_nonce, "");
     let account_status_body = to_bytes(account_status_response.into_body(), usize::MAX)
         .await
         .expect("account status body");
@@ -639,7 +639,7 @@ async fn acme_directory_and_order_flow() {
         .to_str()
         .expect("nonce str")
         .to_owned();
-    assert!(!order_nonce_header.is_empty());
+    assert_ne!(order_nonce_header, "");
     let order_location = response
         .headers()
         .get(header::LOCATION)
@@ -691,7 +691,7 @@ async fn acme_directory_and_order_flow() {
         .expect("order status nonce header")
         .to_str()
         .expect("nonce str");
-    assert!(!order_status_nonce_header.is_empty());
+    assert_ne!(order_status_nonce_header, "");
     let order_status_body = to_bytes(order_status_response.into_body(), usize::MAX)
         .await
         .expect("order status body");
@@ -779,7 +779,7 @@ async fn acme_directory_and_order_flow() {
         .to_str()
         .expect("nonce str")
         .to_owned();
-    assert!(!finalize_nonce_header.is_empty());
+    assert_ne!(finalize_nonce_header, "");
     let finalize_location = finalize_response
         .headers()
         .get(header::LOCATION)
@@ -854,7 +854,7 @@ async fn acme_directory_and_order_flow() {
         .expect("certificate nonce header")
         .to_str()
         .expect("nonce str");
-    assert!(!certificate_nonce.is_empty());
+    assert_ne!(certificate_nonce, "");
     let content_type = certificate_response
         .headers()
         .get(header::CONTENT_TYPE)
@@ -937,7 +937,7 @@ async fn acme_directory_and_order_flow() {
         .expect("revoke nonce header")
         .to_str()
         .expect("nonce str");
-    assert!(!revoke_nonce_header.is_empty());
+    assert_ne!(revoke_nonce_header, "");
     let revoke_body = to_bytes(revoke_response.into_body(), usize::MAX)
         .await
         .expect("revoke body");
@@ -968,7 +968,7 @@ async fn acme_directory_and_order_flow() {
         "urn:ietf:params:acme:error:unauthorized"
     );
     assert_eq!(revoked_error.status, StatusCode::UNAUTHORIZED.as_u16());
-    assert!(!revoked_error.detail.is_empty());
+    assert_ne!(revoked_error.detail, "");
 
     let nonce_response = app
         .clone()
@@ -1022,7 +1022,7 @@ async fn acme_directory_and_order_flow() {
         "urn:ietf:params:acme:error:alreadyRevoked"
     );
     assert_eq!(second_problem.status, StatusCode::OK.as_u16());
-    assert!(!second_problem.detail.is_empty());
+    assert_ne!(second_problem.detail, "");
 }
 
 #[tokio::test]
@@ -1200,7 +1200,7 @@ async fn pkce_flow_succeeds() {
         .expect("body");
     let token: TokenResponse = serde_json::from_slice(&body).expect("token");
     assert_eq!(token.token_type, "Bearer");
-    assert!(!token.refresh_token.is_empty());
+    assert_ne!(token.refresh_token, "");
     assert!(token.refresh_expires_in > 0);
     assert_eq!(token.role, "user");
     assert!(!token.mfa_verified);
@@ -1765,7 +1765,7 @@ async fn transparency_endpoint_returns_snapshot() {
     assert_eq!(tree.domain, "aunsorm-server");
     let first = tree.records.first().expect("records");
     assert!(tree.latest_sequence >= first.sequence);
-    assert!(!tree.tree_head.is_empty());
+    assert_ne!(tree.tree_head, "");
     assert_eq!(first.key_id, "test");
     assert_eq!(first.action, "publish");
     assert!(first.timestamp > 0);
@@ -2161,7 +2161,7 @@ async fn revoke_endpoint_emits_signed_webhook() {
     );
     assert!(client_context
         .get("scope")
-        .map_or(true, |value| value.is_null()));
+        .is_none_or(|value| value.is_null()));
     assert_eq!(
         client_context.get("mfaVerified").and_then(Value::as_bool),
         Some(false)

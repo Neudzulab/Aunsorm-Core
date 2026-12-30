@@ -626,7 +626,7 @@ mod tests {
         let signed = key
             .sign_payload(payload, &sample_nonce(), &sample_url(), KeyBinding::Jwk)
             .expect("ed25519 signature");
-        assert!(!signed.signature.is_empty());
+        assert_ne!(signed.signature, "");
     }
 
     #[test]
