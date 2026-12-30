@@ -51,6 +51,14 @@ impl RotationPolicy {
         let grace_period = Duration::seconds(i64::try_from(grace_secs).map_err(|_| {
             KmsError::Rotation("rotation grace period exceeds i64::MAX seconds".into())
         })?);
+        // A duration that cannot be added to the current time used to panic as soon
+        // as the first deadline was computed.
+        let now = OffsetDateTime::now_utc();
+        if now.checked_add(expires_after).is_none() || now.checked_add(grace_period).is_none() {
+            return Err(KmsError::Rotation(
+                "rotation expiry or grace period is out of the representable range".into(),
+            ));
+        }
         Ok(Self {
             auto_rotate: config.auto_rotate,
             expires_after,
@@ -64,13 +72,21 @@ impl RotationPolicy {
     }
 
     /// Computes the expiration timestamp relative to a creation instant.
+    ///
+    /// A deadline that cannot be represented counts as already passed.
     pub fn compute_expiration(&self, created_at: OffsetDateTime) -> OffsetDateTime {
-        created_at + self.expires_after
+        created_at
+            .checked_add(self.expires_after)
+            .unwrap_or(OffsetDateTime::UNIX_EPOCH)
     }
 
     /// Computes grace deadline for previous key versions.
+    ///
+    /// A deadline that cannot be represented counts as already passed.
     pub fn compute_grace_deadline(&self, activated_at: OffsetDateTime) -> OffsetDateTime {
-        activated_at + self.grace_period
+        activated_at
+            .checked_add(self.grace_period)
+            .unwrap_or(OffsetDateTime::UNIX_EPOCH)
     }
 
     /// Whether the key requires rotation given creation time and current clock.

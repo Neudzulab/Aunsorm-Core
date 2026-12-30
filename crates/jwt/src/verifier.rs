@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use ed25519_dalek::{Signature, Verifier as _};
+use ed25519_dalek::Signature;
 use serde::Deserialize;
 
 use crate::claims::{Audience, Claims, BLANK_JTI_ERROR};
@@ -21,6 +21,7 @@ pub struct JwtVerifier {
     default_kid: Option<String>,
     store: Option<Arc<dyn JtiStore>>,
     leeway: Duration,
+    require_expiration: bool,
 }
 
 impl JwtVerifier {
@@ -45,6 +46,7 @@ impl JwtVerifier {
             default_kid,
             store: None,
             leeway: Duration::from_secs(30),
+            require_expiration: false,
         }
     }
 
@@ -84,6 +86,18 @@ impl JwtVerifier {
         self
     }
 
+    /// Reject tokens that carry no `exp` claim.
+    ///
+    /// A signed token without an expiry stays valid for as long as its key is
+    /// trusted and its replay record can never be purged. Existing verifiers
+    /// keep accepting such tokens unless they opt in; bearer credentials
+    /// should always opt in.
+    #[must_use]
+    pub const fn with_required_expiration(mut self) -> Self {
+        self.require_expiration = true;
+        self
+    }
+
     /// JWT'yi doğrular ve claim'leri döndürür.
     ///
     /// # Errors
@@ -117,6 +131,14 @@ impl JwtVerifier {
                 return Err(JwtError::InvalidClaim("typ", "must be JWT"));
             }
         }
+        // RFC 7515 §4.1.11: a recipient that does not understand a critical
+        // extension must reject the JWS. No extension is implemented here.
+        if header.crit.is_some() {
+            return Err(JwtError::InvalidClaim(
+                "crit",
+                "critical header extensions are not supported",
+            ));
+        }
         let kid = header
             .kid
             .or_else(|| self.default_kid.clone())
@@ -138,8 +160,11 @@ impl JwtVerifier {
             VerificationKey::Ed25519(key) => {
                 let signature =
                     Signature::from_slice(&signature_raw).map_err(|_| JwtError::Signature)?;
+                // Strict verification also refuses small-order keys and
+                // commitments, for which a signature is not bound to one
+                // message or one signer.
                 key.verifying_key()
-                    .verify(&signing_input, &signature)
+                    .verify_strict(&signing_input, &signature)
                     .map_err(|_| JwtError::Signature)?;
             }
             VerificationKey::MlDsa65(key) => {
@@ -193,6 +218,9 @@ impl JwtVerifier {
         let now = options.now.unwrap_or_else(SystemTime::now);
         let leeway = self.leeway;
         claims.validate_temporal_consistency()?;
+        if self.require_expiration && claims.expiration.is_none() {
+            return Err(JwtError::InvalidClaim("exp", "expiration is required"));
+        }
         if let Some(exp) = claims.expiration {
             if now
                 .duration_since(exp)
@@ -269,4 +297,6 @@ struct Header {
     kid: Option<String>,
     #[serde(default)]
     typ: Option<String>,
+    #[serde(default)]
+    crit: Option<serde_json::Value>,
 }

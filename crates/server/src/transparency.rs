@@ -333,6 +333,8 @@ impl TransparencyLedger {
                 Ok(())
             }
             TransparencyLedgerInner::Sqlite { conn } => {
+                use rusqlite::OptionalExtension as _;
+
                 let conn = Arc::clone(conn);
                 tokio::task::spawn_blocking(move || -> Result<(), ServerError> {
                     let timestamp = unix_seconds(SystemTime::now())?;
@@ -341,67 +343,59 @@ impl TransparencyLedger {
                             "şeffaflık olayı serileştirilemedi: {err}"
                         ))
                     })?;
-                    let (prev_hash, last_index) = {
-                        let conn_guard = conn.lock().map_err(|_| {
-                            ServerError::Configuration("SQLite lock poisoned".to_string())
-                        })?;
-                        let mut stmt = conn_guard.prepare(
+                    // Son kaydın okunması ve yeni kaydın eklenmesi tek kilit ve tek bir
+                    // IMMEDIATE işlem altında yapılır. Ayrı ayrı yapıldığında eşzamanlı
+                    // iki ekleme aynı indeksi hesaplıyor ve biri hata veriyordu.
+                    let mut conn_guard = conn.lock().map_err(|_| {
+                        ServerError::Configuration("SQLite lock poisoned".to_string())
+                    })?;
+                    let tx = conn_guard
+                        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                    let last: Option<(i64, Vec<u8>)> = tx
+                        .query_row(
                             "SELECT idx, hash FROM transparency_events ORDER BY idx DESC LIMIT 1",
-                        )?;
-                        let mut rows = stmt.query([])?;
-                        let result: Result<(Option<[u8; HASH_SIZE]>, u64), ServerError> =
-                            if let Some(row) = rows.next()? {
-                                let idx: i64 = row.get(0)?;
-                                let hash_blob: Vec<u8> = row.get(1)?;
-                                if hash_blob.len() != HASH_SIZE {
-                                    return Err(ServerError::Configuration(
-                                        "geçersiz hash uzunluğu".to_string(),
-                                    ));
-                                }
-                                let mut hash = [0_u8; HASH_SIZE];
-                                hash.copy_from_slice(&hash_blob);
-                                Ok((
-                                    Some(hash),
-                                    u64::try_from(idx).map_err(|err| {
-                                        ServerError::Configuration(format!(
-                                            "günlük indeks sınırı aşıldı: {err}"
-                                        ))
-                                    })?,
+                            [],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .optional()?;
+                    let (prev_hash, last_index) = match last {
+                        Some((idx, hash_blob)) => {
+                            let hash: [u8; HASH_SIZE] =
+                                hash_blob.as_slice().try_into().map_err(|_| {
+                                    ServerError::Configuration("geçersiz hash uzunluğu".to_string())
+                                })?;
+                            let idx = u64::try_from(idx).map_err(|err| {
+                                ServerError::Configuration(format!(
+                                    "günlük indeks sınırı aşıldı: {err}"
                                 ))
-                            } else {
-                                Ok((None, 0_u64))
-                            };
-                        drop(rows);
-                        drop(stmt);
-                        drop(conn_guard);
-                        result?
+                            })?;
+                            (Some(hash), idx)
+                        }
+                        None => (None, 0_u64),
                     };
                     let index = last_index + 1;
                     let hash =
                         compute_hash(prev_hash.as_ref(), index, timestamp, payload.as_bytes());
-                    {
-                        let conn_guard = conn.lock().map_err(|_| {
-                            ServerError::Configuration("SQLite lock poisoned".to_string())
-                        })?;
-                        conn_guard.execute(
-                            "INSERT INTO transparency_events(idx, event_ts, event_json, hash)
-                             VALUES (?1, ?2, ?3, ?4)",
-                            (
-                                i64::try_from(index).map_err(|err| {
-                                    ServerError::Configuration(format!(
-                                        "günlük indeks sınırı aşıldı: {err}"
-                                    ))
-                                })?,
-                                i64::try_from(timestamp).map_err(|err| {
-                                    ServerError::Configuration(format!(
-                                        "zaman damgası sınırı aşıldı: {err}"
-                                    ))
-                                })?,
-                                payload,
-                                hash.to_vec(),
-                            ),
-                        )?;
-                    }
+                    tx.execute(
+                        "INSERT INTO transparency_events(idx, event_ts, event_json, hash)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        (
+                            i64::try_from(index).map_err(|err| {
+                                ServerError::Configuration(format!(
+                                    "günlük indeks sınırı aşıldı: {err}"
+                                ))
+                            })?,
+                            i64::try_from(timestamp).map_err(|err| {
+                                ServerError::Configuration(format!(
+                                    "zaman damgası sınırı aşıldı: {err}"
+                                ))
+                            })?,
+                            payload,
+                            hash.to_vec(),
+                        ),
+                    )?;
+                    tx.commit()?;
+                    drop(conn_guard);
                     Ok(())
                 })
                 .await
@@ -500,6 +494,38 @@ mod tests {
         let snapshot = ledger.snapshot().await.expect("snapshot");
         assert_eq!(snapshot.entries.len(), 2);
         assert!(snapshot.transcript_hash.is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sqlite_ledger_keeps_one_chain_under_concurrent_appends() {
+        let directory = tempfile::tempdir().expect("temporary transparency directory");
+        let backend = LedgerBackend::Sqlite(directory.path().join("transparency.sqlite"));
+        let ledger = std::sync::Arc::new(
+            TransparencyLedger::new(backend, Vec::new()).expect("open transparency ledger"),
+        );
+        let expires_at = SystemTime::now();
+        let tasks: Vec<_> = (0..64)
+            .map(|number| {
+                let ledger = std::sync::Arc::clone(&ledger);
+                tokio::spawn(async move {
+                    ledger
+                        .record_token(&format!("jti-{number}"), Some("alice"), None, expires_at)
+                        .await
+                })
+            })
+            .collect();
+        for task in tasks {
+            task.await.expect("append task").expect("append event");
+        }
+
+        let snapshot = ledger.snapshot().await.expect("snapshot");
+        assert_eq!(snapshot.entries.len(), 64);
+        let mut previous: Option<&str> = None;
+        for (offset, entry) in snapshot.entries.iter().enumerate() {
+            assert_eq!(entry.index, u64::try_from(offset).expect("index") + 1);
+            assert_eq!(entry.previous_hash.as_deref(), previous);
+            previous = Some(entry.hash.as_str());
+        }
     }
 
     #[test]

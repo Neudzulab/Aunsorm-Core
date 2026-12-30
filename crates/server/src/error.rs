@@ -160,6 +160,17 @@ impl ApiError {
         )
     }
 
+    /// 429: çağıran bir sınırı aştı; bir süre sonra yeniden denemelidir.
+    pub fn too_many_requests(message: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            ErrorBody {
+                error: "temporarily_unavailable",
+                error_description: message.into(),
+            },
+        )
+    }
+
     pub fn unprocessable_entity(message: impl Into<String>) -> Self {
         Self::new(
             StatusCode::UNPROCESSABLE_ENTITY,

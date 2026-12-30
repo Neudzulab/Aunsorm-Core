@@ -188,14 +188,38 @@ fn derive_salts(
     Ok((password_salt, salts))
 }
 
+/// `AUNSORM_STRICT` için sunucu, KMS ve PQC ile aynı kural: `1/true/yes/on` açar;
+/// değişkenin yokluğu, boş değer ve `0/false/no/off` kapatır. Tanınmayan değer strict
+/// sayılır; yanlış yazılmış bir bayrak korumayı sessizce kapatmamalıdır.
 fn default_strict() -> bool {
-    env::var("AUNSORM_STRICT")
-        .map(|value| matches_ignore_case(&value, ["1", "true"]))
-        .unwrap_or(false)
+    match env::var("AUNSORM_STRICT") {
+        Ok(value) => strict_flag(&value),
+        Err(env::VarError::NotPresent) => false,
+        Err(env::VarError::NotUnicode(_)) => true,
+    }
 }
 
-fn matches_ignore_case(value: &str, accepted: [&str; 2]) -> bool {
-    accepted
-        .iter()
-        .any(|candidate| value.eq_ignore_ascii_case(candidate))
+fn strict_flag(value: &str) -> bool {
+    !matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "" | "0" | "false" | "no" | "off"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strict_flag;
+
+    #[test]
+    fn strict_flag_matches_the_server_spellings_and_fails_closed() {
+        for value in ["", "  ", "0", "false", "FALSE", "no", "Off", " off "] {
+            assert!(!strict_flag(value), "{value:?}");
+        }
+        for value in ["1", "true", "TRUE", " yes ", "on", "ON\n"] {
+            assert!(strict_flag(value), "{value:?}");
+        }
+        for value in ["enabled", "2", "strict", "tru"] {
+            assert!(strict_flag(value), "{value:?}");
+        }
+    }
 }

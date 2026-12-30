@@ -178,7 +178,7 @@ impl LocalBackend {
         let mut seed = Zeroizing::new([0u8; 32]);
         seed.copy_from_slice(decoded.as_ref());
         let signing_key = SigningKey::from_bytes(&seed);
-        let mut public = VerifyingKey::from(&signing_key).to_bytes();
+        let public = VerifyingKey::from(&signing_key).to_bytes();
         if let Some(explicit) = &entry.public_key {
             let decoded = STANDARD.decode(explicit.as_bytes()).map_err(|err| {
                 KmsError::Config(format!(
@@ -189,8 +189,14 @@ impl LocalBackend {
             let parsed: [u8; 32] = decoded.as_slice().try_into().map_err(|_| {
                 KmsError::Config(format!("public key for {} must be 32 bytes", entry.id))
             })?;
+            // The advertised verification key must be the one the seed signs
+            // with. Accepting a different value would let a store document
+            // publish a key whose private half is held by someone else.
             if parsed != public {
-                public = parsed;
+                return Err(KmsError::Config(format!(
+                    "public key for {} does not match its signing seed",
+                    entry.id
+                )));
             }
         }
         let metadata = entry.metadata.clone().unwrap_or_default();
@@ -819,6 +825,13 @@ impl HistoricalVersionDocument {
                 key_id
             ))
         })?;
+        // A retained version is still published for verification during its
+        // grace window, so it must also be bound to its own seed.
+        if VerifyingKey::from(&SigningKey::from_bytes(&seed)).to_bytes() != public {
+            return Err(KmsError::Config(format!(
+                "historical public key for {key_id} does not match its signing seed"
+            )));
+        }
         let valid_until =
             parse_optional_timestamp(self.valid_until.as_deref(), key_id, "valid_until")?;
         Ok(Some(KeyVersion {

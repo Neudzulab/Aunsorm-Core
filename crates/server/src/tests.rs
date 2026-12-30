@@ -38,9 +38,12 @@ use crate::fabric::{
     canonical_challenge, FABRIC_POC_CHANNEL, FABRIC_POC_DID, FABRIC_POC_KEY_SEED,
     FABRIC_POC_METHOD_ID, FABRIC_POC_TRANSACTION_ID,
 };
-use crate::state::{debug_totp_for, ServerState};
+use crate::state::{debug_totp_for, MfaOutcome, ServerState};
 use ed25519_dalek::Signer;
-use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, PKCS_ED25519};
+use rcgen::{
+    CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, KeyPair,
+    KeyUsagePurpose, SanType, PKCS_ED25519,
+};
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
 use tokio::time::timeout;
@@ -1752,11 +1755,131 @@ async fn transparency_endpoint_returns_snapshot() {
     assert_eq!(first.action, "publish");
     assert!(first.timestamp > 0);
     let snapshot = state.transparency_tree_snapshot().await;
+    // The response is the server's own log, not a fixed placeholder.
+    assert_eq!(tree.tree_head, hex::encode(snapshot.head));
+    assert_eq!(tree.latest_sequence, snapshot.latest_sequence());
+    assert_eq!(tree.records.len(), snapshot.records.len());
+    for (served, logged) in tree.records.iter().zip(&snapshot.records) {
+        assert_eq!(served.sequence, logged.sequence);
+        assert_eq!(served.timestamp, logged.timestamp);
+        assert_eq!(served.key_id, logged.event.key_id);
+        assert_eq!(served.action, logged.event.action.to_string());
+    }
     let expected_hash = snapshot
         .transcript_hash()
         .expect("transcript hash")
         .map(hex::encode);
     assert_eq!(tree.transcript_hash, expected_hash);
+}
+
+async fn oauth_begin_code(app: &Router, code_challenge: &str) -> String {
+    let payload = json!({
+        "subject": "alice",
+        "client_id": "demo-client",
+        "redirect_uri": "https://app.example.com/callback",
+        "code_challenge": code_challenge,
+        "code_challenge_method": "S256"
+    });
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/begin-auth")
+                .header("content-type", "application/json")
+                .body(Body::from(payload.to_string()))
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let begin: BeginAuthResponse = serde_json::from_slice(&body).expect("json");
+    begin.code
+}
+
+async fn oauth_redeem_code(
+    app: &Router,
+    code: &str,
+    code_verifier: &str,
+    client_id: &str,
+    redirect_uri: &str,
+) -> StatusCode {
+    let payload = json!({
+        "grant_type": "authorization_code",
+        "code": code,
+        "code_verifier": code_verifier,
+        "client_id": client_id,
+        "redirect_uri": redirect_uri
+    });
+    app.clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/token")
+                .header("content-type", "application/json")
+                .body(Body::from(payload.to_string()))
+                .expect("request"),
+        )
+        .await
+        .expect("response")
+        .status()
+}
+
+#[tokio::test]
+async fn authorization_code_is_single_use_and_bound_to_its_request() {
+    const REDIRECT: &str = "https://app.example.com/callback";
+    let state = setup_state();
+    let app = build_router(&state);
+    let verifier = "correcthorsebatterystaplepkce-verifier-000000000000000000000";
+    let other_verifier = "another-verifier-that-is-long-enough-to-be-accepted-0000000";
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+
+    // The code is redeemed once; a second presentation is refused.
+    let code = oauth_begin_code(&app, &challenge).await;
+    assert_eq!(
+        oauth_redeem_code(&app, &code, verifier, "demo-client", REDIRECT).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        oauth_redeem_code(&app, &code, verifier, "demo-client", REDIRECT).await,
+        StatusCode::BAD_REQUEST
+    );
+
+    // A verifier that does not match the challenge is refused, and the attempt spends the
+    // code: whoever intercepted it cannot keep guessing.
+    let code = oauth_begin_code(&app, &challenge).await;
+    assert_eq!(
+        oauth_redeem_code(&app, &code, other_verifier, "demo-client", REDIRECT).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        oauth_redeem_code(&app, &code, verifier, "demo-client", REDIRECT).await,
+        StatusCode::BAD_REQUEST
+    );
+
+    // Another client cannot redeem the code.
+    let code = oauth_begin_code(&app, &challenge).await;
+    assert_eq!(
+        oauth_redeem_code(&app, &code, verifier, "webapp-123", REDIRECT).await,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Nor can it be redeemed for a different redirect URI, even a registered one.
+    let code = oauth_begin_code(&app, &challenge).await;
+    assert_eq!(
+        oauth_redeem_code(
+            &app,
+            &code,
+            verifier,
+            "demo-client",
+            "https://demo.example.com/oauth/callback"
+        )
+        .await,
+        StatusCode::BAD_REQUEST
+    );
 }
 
 #[tokio::test]
@@ -3829,6 +3952,82 @@ async fn media_token_accepts_confidential_service_bearer() {
 }
 
 #[tokio::test]
+async fn revoked_service_bearer_is_refused_by_service_auth() {
+    let state = setup_state();
+    let app = build_router(&state);
+    let (status, token) = send_json(
+        &app,
+        "POST",
+        "/oauth/token",
+        Some(json!({
+            "grant_type": "client_credentials",
+            "client_id": "service-client",
+            "client_secret": "aunsorm-service-secret"
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let access_token = token["access_token"].as_str().expect("token").to_owned();
+    let bearer = format!("Bearer {access_token}");
+    let (status, _) = send_json(
+        &app,
+        "POST",
+        "/security/generate-media-token",
+        Some(media_token_body()),
+        &[("authorization", bearer.as_str())],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = send_json(
+        &app,
+        "POST",
+        "/oauth/revoke",
+        Some(json!({ "token": access_token, "token_type_hint": "access_token" })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // İptal edilen token, süresi dolmamış olsa da iç servis çağrılarını yetkilendirmez.
+    let (status, _) = send_json(
+        &app,
+        "POST",
+        "/security/generate-media-token",
+        Some(media_token_body()),
+        &[("authorization", bearer.as_str())],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Yeni alınan token etkilenmez.
+    let (status, fresh) = send_json(
+        &app,
+        "POST",
+        "/oauth/token",
+        Some(json!({
+            "grant_type": "client_credentials",
+            "client_id": "service-client",
+            "client_secret": "aunsorm-service-secret"
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let bearer = format!("Bearer {}", fresh["access_token"].as_str().expect("token"));
+    let (status, _) = send_json(
+        &app,
+        "POST",
+        "/security/generate-media-token",
+        Some(media_token_body()),
+        &[("authorization", bearer.as_str())],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn media_token_rejects_non_service_bearers() {
     let state = setup_state();
     let app = build_router(&state);
@@ -3867,20 +4066,9 @@ async fn media_token_rejects_non_service_bearers() {
         &[],
     )
     .await;
-    if status == StatusCode::OK {
-        let token = spoof["access_token"].as_str().expect("token");
-        assert_eq!(decode_claims(token)["extras"]["clientId"], "demo-client");
-        let bearer = format!("Bearer {token}");
-        let (status, _) = send_json(
-            &app,
-            "POST",
-            "/security/generate-media-token",
-            Some(media_token_body()),
-            &[("authorization", bearer.as_str())],
-        )
-        .await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-    }
+    // Gizli anahtarsız istemci client_credentials ile hiç token alamaz.
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(spoof.get("access_token").is_none());
 
     // Garbage bearer
     let (status, _) = send_json(
@@ -4107,6 +4295,36 @@ async fn client_credentials_cannot_mint_mfa_role_for_public_client() {
 }
 
 #[tokio::test]
+async fn client_credentials_is_refused_for_clients_without_a_secret() {
+    // RFC 6749 §4.4: yalnız gizli istemciler. Gizli anahtarsız bir istemci, seçtiği
+    // özne ve rol için imzalı token alabiliyordu.
+    let state = setup_state();
+    let app = build_router(&state);
+    for (client_id, extras) in [
+        ("demo-client", json!({})),
+        ("demo-client", json!({ "sub": "alice", "role": "user" })),
+        ("takemdm-auth", json!({ "sub": "victim", "role": "admin" })),
+        ("takemdm-auth", json!({ "role": "service" })),
+    ] {
+        let (status, body) = send_json(
+            &app,
+            "POST",
+            "/oauth/token",
+            Some(json!({
+                "grant_type": "client_credentials",
+                "client_id": client_id,
+                "extras": extras
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{client_id}");
+        assert_eq!(body["error"], "invalid_client", "{client_id}");
+        assert!(body.get("access_token").is_none(), "{client_id}");
+    }
+}
+
+#[tokio::test]
 async fn client_credentials_extras_cannot_claim_mfa_verified() {
     let state = setup_state();
     let app = build_router(&state);
@@ -4116,7 +4334,8 @@ async fn client_credentials_extras_cannot_claim_mfa_verified() {
         "/oauth/token",
         Some(json!({
             "grant_type": "client_credentials",
-            "client_id": "demo-client",
+            "client_id": "service-client",
+            "client_secret": "aunsorm-service-secret",
             "extras": { "mfaVerified": true }
         })),
         &[],
@@ -4203,7 +4422,11 @@ async fn introspect_does_not_consume_token_and_revoke_still_applies() {
         &app,
         "POST",
         "/oauth/token",
-        Some(json!({ "grant_type": "client_credentials", "client_id": "demo-client" })),
+        Some(json!({
+            "grant_type": "client_credentials",
+            "client_id": "service-client",
+            "client_secret": "aunsorm-service-secret"
+        })),
         &[],
     )
     .await;
@@ -4499,4 +4722,471 @@ fn previous_ml_dsa_overlap_rejects_collisions_and_requires_current_key() {
             .with_previous_ml_dsa(key.public_key())
             .is_err());
     }
+}
+
+// ── Denetim 2026-12: MFA deneme sınırı, bekleyen istek sınırı, uç doğrulama ──
+
+/// Verilen an için geçerli üç TOTP adımının hiçbirine eşit olmayan bir kod.
+fn wrong_totp_for(state: &ServerState, subject: &str, at: SystemTime) -> String {
+    let valid: Vec<String> = [
+        at - Duration::from_secs(30),
+        at,
+        at + Duration::from_secs(30),
+    ]
+    .into_iter()
+    .filter_map(|moment| debug_totp_for(state, subject, moment))
+    .collect();
+    (0..10)
+        .map(|value| format!("{value:06}"))
+        .find(|candidate| !valid.contains(candidate))
+        .expect("a code outside the accepted window")
+}
+
+#[tokio::test]
+async fn mfa_codes_are_single_use_and_guessing_locks_the_subject() {
+    let state = setup_state();
+    let now = SystemTime::now();
+    let code = debug_totp_for(&state, "alice", now).expect("mfa code");
+    assert_eq!(
+        state.verify_mfa_code("alice", &code, now).expect("verify"),
+        MfaOutcome::Accepted
+    );
+    // Aynı kod, penceresi içinde ikinci kez kabul edilmez.
+    assert_eq!(
+        state.verify_mfa_code("alice", &code, now).expect("verify"),
+        MfaOutcome::Rejected
+    );
+
+    let state = setup_state();
+    let wrong = wrong_totp_for(&state, "alice", now);
+    for _ in 0..5 {
+        assert_eq!(
+            state.verify_mfa_code("alice", &wrong, now).expect("verify"),
+            MfaOutcome::Rejected
+        );
+    }
+    // Kilit sırasında doğru kod da kabul edilmez.
+    assert_eq!(
+        state.verify_mfa_code("alice", &code, now).expect("verify"),
+        MfaOutcome::Locked
+    );
+    let later = now + Duration::from_secs(61);
+    let later_code = debug_totp_for(&state, "alice", later).expect("mfa code");
+    assert_eq!(
+        state
+            .verify_mfa_code("alice", &later_code, later)
+            .expect("verify"),
+        MfaOutcome::Accepted
+    );
+
+    // Kayıtlı olmayan özneler için durum tutulmaz ve kilit oluşmaz.
+    for _ in 0..20 {
+        assert_eq!(
+            state
+                .verify_mfa_code("nobody", "000000", now)
+                .expect("verify"),
+            MfaOutcome::Rejected
+        );
+    }
+}
+
+#[tokio::test]
+async fn token_endpoint_reports_mfa_lockout() {
+    let state = setup_state();
+    let app = build_router(&state);
+    let code_verifier = "mfa-lockout-code-verifier-0000000000000000000000000000";
+    let code_challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(code_verifier.as_bytes()));
+    let now = SystemTime::now();
+    let wrong = wrong_totp_for(&state, "alice", now);
+    let good = debug_totp_for(&state, "alice", now).expect("mfa code");
+
+    let mut statuses = Vec::new();
+    for mfa_code in [&wrong, &wrong, &wrong, &wrong, &wrong, &good] {
+        let (status, begin) = send_json(
+            &app,
+            "POST",
+            "/oauth/begin-auth",
+            Some(json!({
+                "subject": "alice",
+                "client_id": "demo-client",
+                "redirect_uri": "https://app.example.com/callback",
+                "role": "admin",
+                "code_challenge": code_challenge,
+                "code_challenge_method": "S256"
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = send_json(
+            &app,
+            "POST",
+            "/oauth/token",
+            Some(json!({
+                "grant_type": "authorization_code",
+                "code": begin["code"],
+                "code_verifier": code_verifier,
+                "client_id": "demo-client",
+                "redirect_uri": "https://app.example.com/callback",
+                "mfa_code": mfa_code,
+            })),
+            &[],
+        )
+        .await;
+        statuses.push(status);
+    }
+    assert_eq!(statuses[..5], [StatusCode::BAD_REQUEST; 5]);
+    assert_eq!(statuses[5], StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn begin_auth_bounds_caller_supplied_values() {
+    let state = setup_state();
+    let app = build_router(&state);
+    let code_challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(b"bounded-values-verifier"));
+    let base = json!({
+        "subject": "alice",
+        "client_id": "demo-client",
+        "redirect_uri": "https://app.example.com/callback",
+        "code_challenge": code_challenge,
+        "code_challenge_method": "S256"
+    });
+
+    let mut long_state = base.clone();
+    long_state["state"] = json!("s".repeat(513));
+    let (status, _) = send_json(&app, "POST", "/oauth/begin-auth", Some(long_state), &[]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let mut long_subject = base.clone();
+    long_subject["subject"] = json!("a".repeat(257));
+    let (status, _) = send_json(&app, "POST", "/oauth/begin-auth", Some(long_subject), &[]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let mut accepted = base;
+    accepted["state"] = json!("s".repeat(512));
+    let (status, _) = send_json(&app, "POST", "/oauth/begin-auth", Some(accepted), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn revoke_ignores_unknown_token_type_hints() {
+    let state = setup_state();
+    let app = build_router(&state);
+    let (status, _) = send_json(
+        &app,
+        "POST",
+        "/oauth/revoke",
+        Some(json!({ "token": "not-a-token", "token_type_hint": "x".repeat(4096) })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn endpoint_validation_requires_a_service_caller_and_a_public_target() {
+    let state = setup_state();
+    let app = crate::routes::build_router_for_service_mode(&state, false, Some("gateway"));
+    let internal_target = json!({ "url": "http://127.0.0.1:50011/health", "method": "GET" });
+
+    // Kimlik bilgisi olmadan uç hiç çalışmaz.
+    let (status, _) = send_json(
+        &app,
+        "POST",
+        "/validate/endpoint",
+        Some(internal_target.clone()),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Doğrulanmış çağıran için de iç ağ ve metadata adresleri reddedilir.
+    for url in [
+        "http://127.0.0.1:50011/health",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://10.0.0.5/",
+        "http://[::1]/",
+        "http://localhost:50011/health",
+        "file:///etc/passwd",
+    ] {
+        let (status, body) = send_json(
+            &app,
+            "POST",
+            "/validate/endpoint",
+            Some(json!({ "url": url, "method": "GET" })),
+            &[(INTERNAL_SECRET_HEADER, TEST_INTERNAL_SECRET)],
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{url}");
+        assert_eq!(body["success"], false, "{url}");
+        assert!(body["body"].is_null(), "{url}");
+    }
+}
+
+#[tokio::test]
+async fn jwt_verify_rejects_unbounded_contract_values() {
+    let state = setup_state();
+    let app = build_router(&state);
+    for field in ["tokenPurpose", "tokenIntent", "transport"] {
+        for value in [
+            "p".repeat(65),
+            "has space".to_owned(),
+            "semi;colon".to_owned(),
+        ] {
+            let mut payload = json!({ "token": "placeholder" });
+            payload[field] = json!(value);
+            let (status, body) =
+                send_json(&app, "POST", "/security/jwt-verify", Some(payload), &[]).await;
+            assert_eq!(status, StatusCode::OK, "{field}");
+            assert_eq!(body["valid"], false, "{field}");
+            assert_eq!(
+                body["replay"]["reason"], "contract-value-invalid",
+                "{field}"
+            );
+        }
+    }
+}
+
+// ── Denetim 2026-12: ACME sertifika içeriği ve geçerlilik politikası ──
+
+async fn acme_test_nonce(state: &ServerState) -> ReplayNonce {
+    ReplayNonce::parse(state.acme().next_nonce().await).expect("nonce")
+}
+
+/// Servis üzerinde bir ACME hesabı açar ve `kid` değerini döndürür.
+async fn acme_test_account(state: &ServerState, key: &Ed25519AccountKey) -> String {
+    let payload = NewAccountRequest::builder()
+        .contact(AccountContact::email("security@example.com").expect("contact"))
+        .terms_of_service_agreed(true)
+        .build();
+    let jws = key
+        .sign_json(
+            &payload,
+            &acme_test_nonce(state).await,
+            state.acme().new_account_url(),
+            KeyBinding::Jwk,
+        )
+        .expect("account jws");
+    state
+        .acme()
+        .handle_new_account(jws)
+        .await
+        .expect("account")
+        .location
+}
+
+/// Order açar; order kimliğini ve finalize adresini döndürür.
+async fn acme_test_order(
+    state: &ServerState,
+    key: &Ed25519AccountKey,
+    kid: &str,
+    request: &NewOrderRequest,
+) -> Result<(String, Url), crate::acme::AcmeProblem> {
+    let jws = key
+        .sign_json(
+            request,
+            &acme_test_nonce(state).await,
+            state.acme().new_order_url(),
+            KeyBinding::Kid(kid),
+        )
+        .expect("order jws");
+    let outcome = state.acme().handle_new_order(jws).await?;
+    let order_id = outcome
+        .location
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .expect("order id")
+        .to_owned();
+    let body = serde_json::to_value(&outcome.response).expect("order json");
+    let finalize = Url::parse(body["finalize"].as_str().expect("finalize")).expect("finalize url");
+    Ok((order_id, finalize))
+}
+
+/// CSR ile order'ı sonlandırır ve verilen yaprak sertifikanın DER gövdesini döndürür.
+async fn acme_test_finalize(
+    state: &ServerState,
+    key: &Ed25519AccountKey,
+    kid: &str,
+    order: &(String, Url),
+    csr: &CertificateParams,
+) -> Result<Vec<u8>, crate::acme::AcmeProblem> {
+    let csr_key = KeyPair::generate_for(&PKCS_ED25519).expect("csr key");
+    let csr = csr.serialize_request(&csr_key).expect("csr");
+    let payload = json!({ "csr": URL_SAFE_NO_PAD.encode(csr.der().as_ref()) });
+    let jws = key
+        .sign_json(
+            &payload,
+            &acme_test_nonce(state).await,
+            &order.1,
+            KeyBinding::Kid(kid),
+        )
+        .expect("finalize jws");
+    state.acme().handle_finalize_order(&order.0, jws).await?;
+    let bundle = state.acme().certificate_pem_bundle(&order.0).await?;
+    let (_, pem) = parse_x509_pem(bundle.as_bytes()).expect("leaf pem");
+    Ok(pem.contents)
+}
+
+#[tokio::test]
+async fn acme_certificate_content_comes_from_the_order_not_the_csr() {
+    let state = setup_state();
+    let key = Ed25519AccountKey::from_seed([11_u8; 32]);
+    let kid = acme_test_account(&state, &key).await;
+    let request = NewOrderRequest::builder()
+        .identifier(OrderIdentifier::dns("example.com").expect("dns"))
+        .build()
+        .expect("order");
+    let order = acme_test_order(&state, &key, &kid, &request)
+        .await
+        .expect("order");
+
+    // CSR, order ile aynı adı taşır ama kendine bir CA sertifikası tarif eder.
+    let mut csr = CertificateParams::new(vec!["example.com".to_string()]).expect("params");
+    let mut subject = DistinguishedName::new();
+    subject.push(DnType::CommonName, "bank.example");
+    subject.push(DnType::OrganizationName, "Trusted Bank");
+    csr.distinguished_name = subject;
+    csr.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    csr.extended_key_usages = vec![
+        ExtendedKeyUsagePurpose::ClientAuth,
+        ExtendedKeyUsagePurpose::CodeSigning,
+    ];
+    let leaf_der = acme_test_finalize(&state, &key, &kid, &order, &csr)
+        .await
+        .expect("finalize");
+    let (_, leaf) = X509Certificate::from_der(&leaf_der).expect("leaf certificate");
+
+    let subject = leaf.subject().to_string();
+    assert_eq!(subject, "CN=example.com", "{subject}");
+
+    let key_usage = leaf.key_usage().expect("key usage").expect("present").value;
+    assert!(key_usage.digital_signature());
+    assert!(key_usage.key_encipherment());
+    assert!(!key_usage.key_cert_sign());
+    assert!(!key_usage.crl_sign());
+
+    let extended = leaf
+        .extended_key_usage()
+        .expect("extended key usage")
+        .expect("present")
+        .value;
+    assert!(extended.server_auth);
+    assert!(!extended.client_auth);
+    assert!(!extended.code_signing);
+    assert!(!extended.any);
+
+    let constraints = leaf
+        .basic_constraints()
+        .expect("basic constraints")
+        .expect("basicConstraints must be explicit")
+        .value;
+    assert!(!constraints.ca);
+
+    let names = &leaf
+        .subject_alternative_name()
+        .expect("san")
+        .expect("present")
+        .value
+        .general_names;
+    assert_eq!(names.len(), 1);
+    assert!(matches!(names[0], GeneralName::DNSName("example.com")));
+}
+
+#[tokio::test]
+async fn acme_finalize_rejects_names_outside_the_order() {
+    let state = setup_state();
+    let key = Ed25519AccountKey::from_seed([12_u8; 32]);
+    let kid = acme_test_account(&state, &key).await;
+    let request = NewOrderRequest::builder()
+        .identifier(OrderIdentifier::dns("example.com").expect("dns"))
+        .build()
+        .expect("order");
+
+    // Order kapsamında olmayan ek bir DNS adı.
+    let order = acme_test_order(&state, &key, &kid, &request)
+        .await
+        .expect("order");
+    let csr = CertificateParams::new(vec![
+        "example.com".to_string(),
+        "admin.internal.example".to_string(),
+    ])
+    .expect("params");
+    let problem = acme_test_finalize(&state, &key, &kid, &order, &csr)
+        .await
+        .expect_err("extra name must be refused");
+    assert_eq!(problem.status(), StatusCode::BAD_REQUEST);
+    assert!(state.acme().certificate_pem_bundle(&order.0).await.is_err());
+
+    // Order kapsamında olmayan bir IP adresi.
+    let order = acme_test_order(&state, &key, &kid, &request)
+        .await
+        .expect("order");
+    let mut csr = CertificateParams::new(vec!["example.com".to_string()]).expect("params");
+    csr.subject_alt_names
+        .push(SanType::IpAddress("10.0.0.1".parse().expect("ip")));
+    let problem = acme_test_finalize(&state, &key, &kid, &order, &csr)
+        .await
+        .expect_err("extra address must be refused");
+    assert_eq!(problem.status(), StatusCode::BAD_REQUEST);
+
+    // DNS/IP dışındaki ad türleri (ör. e-posta) hiç kabul edilmez.
+    let order = acme_test_order(&state, &key, &kid, &request)
+        .await
+        .expect("order");
+    let mut csr = CertificateParams::new(vec!["example.com".to_string()]).expect("params");
+    csr.subject_alt_names.push(SanType::Rfc822Name(
+        "ceo@example.com".try_into().expect("email"),
+    ));
+    let problem = acme_test_finalize(&state, &key, &kid, &order, &csr)
+        .await
+        .expect_err("other name types must be refused");
+    assert_eq!(problem.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn acme_validity_is_bounded_by_policy() {
+    let state = setup_state();
+    let key = Ed25519AccountKey::from_seed([13_u8; 32]);
+    let kid = acme_test_account(&state, &key).await;
+    let now = OffsetDateTime::now_utc();
+    let slack = TimeDuration::minutes(5);
+
+    // On yıl geriye ve on yıl ileriye uzanan bir istek politikaya kırpılır.
+    let request = NewOrderRequest::builder()
+        .identifier(OrderIdentifier::dns("example.com").expect("dns"))
+        .not_before(now - TimeDuration::days(3650))
+        .not_after(now + TimeDuration::days(3650))
+        .build()
+        .expect("order");
+    let order = acme_test_order(&state, &key, &kid, &request)
+        .await
+        .expect("order");
+    let csr = CertificateParams::new(vec!["example.com".to_string()]).expect("params");
+    let leaf_der = acme_test_finalize(&state, &key, &kid, &order, &csr)
+        .await
+        .expect("finalize");
+    let (_, leaf) = X509Certificate::from_der(&leaf_der).expect("leaf certificate");
+    let not_before = leaf.validity().not_before.to_datetime();
+    let not_after = leaf.validity().not_after.to_datetime();
+    assert!(
+        not_before >= now - TimeDuration::hours(1) - slack,
+        "{not_before}"
+    );
+    assert!(
+        not_after <= now + TimeDuration::days(90) + slack,
+        "{not_after}"
+    );
+
+    // Tümüyle politika dışında kalan bir aralık order aşamasında reddedilir.
+    let request = NewOrderRequest::builder()
+        .identifier(OrderIdentifier::dns("example.com").expect("dns"))
+        .not_before(now + TimeDuration::days(200))
+        .not_after(now + TimeDuration::days(300))
+        .build()
+        .expect("order");
+    let problem = acme_test_order(&state, &key, &kid, &request)
+        .await
+        .expect_err("window outside policy");
+    assert_eq!(problem.status(), StatusCode::BAD_REQUEST);
 }

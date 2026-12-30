@@ -563,6 +563,350 @@ fn gcp_resource_validation_rejected() {
     }
 }
 
+#[cfg(any(feature = "kms-gcp", feature = "kms-azure"))]
+type MockResponse = Response<std::io::Cursor<Vec<u8>>>;
+
+/// Loopback mock that answers every request through `respond` until `finish`.
+#[cfg(any(feature = "kms-gcp", feature = "kms-azure"))]
+struct MockEndpoint {
+    server: Arc<Server>,
+    worker: thread::JoinHandle<()>,
+}
+
+#[cfg(any(feature = "kms-gcp", feature = "kms-azure"))]
+impl MockEndpoint {
+    fn start<F>(respond: F) -> Self
+    where
+        F: Fn(&Method, &str, &str) -> MockResponse + Send + 'static,
+    {
+        let server = Arc::new(Server::http(("127.0.0.1", 0)).expect("server"));
+        let listener = Arc::clone(&server);
+        let worker = thread::spawn(move || {
+            for mut request in listener.incoming_requests() {
+                let mut body = String::new();
+                let mut reader = request.as_reader();
+                std::io::Read::read_to_string(&mut reader, &mut body).expect("read body");
+                let response = respond(request.method(), request.url(), &body);
+                request.respond(response).expect("respond");
+            }
+        });
+        Self { server, worker }
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://{}", self.server.server_addr())
+    }
+
+    fn finish(self) {
+        self.server.unblock();
+        self.worker.join().expect("mock endpoint thread");
+    }
+}
+
+#[cfg(any(feature = "kms-gcp", feature = "kms-azure"))]
+fn json_response(body: &serde_json::Value) -> MockResponse {
+    Response::from_string(body.to_string())
+        .with_header(Header::from_bytes("content-type", "application/json").unwrap())
+}
+
+/// Describes `trusted` on GET. On POST it signs the posted message and
+/// misbehaves when the message names one of the attacks.
+#[cfg(any(feature = "kms-gcp", feature = "kms-azure"))]
+fn substituting_endpoint(trusted: &SigningKey, rogue: &SigningKey) -> MockEndpoint {
+    let trusted = trusted.clone();
+    let rogue = rogue.clone();
+    MockEndpoint::start(move |method, _url, body| {
+        let public = |key: &SigningKey| STANDARD.encode(key.verifying_key().as_bytes());
+        if *method == Method::Get {
+            return json_response(&serde_json::json!({ "public_key": public(&trusted) }));
+        }
+        let payload: serde_json::Value = serde_json::from_str(body).expect("json body");
+        let message = STANDARD
+            .decode(payload["message"].as_str().expect("message field"))
+            .expect("message base64");
+        let sign = |key: &SigningKey| STANDARD.encode(key.sign(&message).to_bytes());
+        let answer = match message.as_slice() {
+            b"substituted key" => serde_json::json!({
+                "signature": sign(&rogue),
+                "public_key": public(&rogue),
+            }),
+            b"forged signature" => serde_json::json!({ "signature": sign(&rogue) }),
+            b"renamed kid" => serde_json::json!({
+                "signature": sign(&trusted),
+                "kid": "rogue-kid",
+            }),
+            _ => serde_json::json!({
+                "signature": sign(&trusted),
+                "public_key": public(&trusted),
+            }),
+        };
+        json_response(&answer)
+    })
+}
+
+/// A key and kid that are pinned or were learned on first use stay in force.
+#[cfg(any(feature = "kms-gcp", feature = "kms-azure"))]
+fn assert_remote_identity_is_stable(
+    client: &KmsClient,
+    descriptor: &KeyDescriptor,
+    trusted: &VerifyingKey,
+    kid: &str,
+) {
+    let assert_identity = |context: &str| {
+        assert_eq!(
+            client.public_ed25519(descriptor).expect("public"),
+            trusted.to_bytes(),
+            "{context}"
+        );
+        assert_eq!(client.key_kid(descriptor).expect("kid"), kid, "{context}");
+    };
+    assert_identity("first use");
+    for attack in ["substituted key", "forged signature", "renamed kid"] {
+        assert!(
+            matches!(
+                client.sign_ed25519(descriptor, attack.as_bytes()),
+                Err(crate::KmsError::Crypto(_))
+            ),
+            "{attack}"
+        );
+        assert_identity(attack);
+    }
+    let signature = client
+        .sign_ed25519(descriptor, b"honest")
+        .expect("honest signature");
+    let signature = Signature::from_slice(&signature).expect("signature bytes");
+    trusted
+        .verify_strict(b"honest", &signature)
+        .expect("honest signature verifies");
+}
+
+/// `(base_url, strict, accepted)` cases shared by the remote backends.
+#[cfg(any(feature = "kms-gcp", feature = "kms-azure"))]
+const ENDPOINT_CASES: [(&str, bool, bool); 12] = [
+    ("https://kms.example", false, true),
+    ("https://kms.example", true, true),
+    ("http://localhost:8080", false, true),
+    ("http://127.0.0.1:8080", false, true),
+    ("http://127.8.9.10", false, true),
+    ("http://[::1]:8080", false, true),
+    ("http://127.0.0.1:8080", true, false),
+    ("http://localhost:8080", true, false),
+    ("http://kms.example", false, false),
+    ("http://localhost.example", false, false),
+    ("http://10.0.0.1", false, false),
+    ("ftp://kms.example", false, false),
+];
+
+#[cfg(any(feature = "kms-gcp", feature = "kms-azure"))]
+fn assert_endpoint_policy(build: impl Fn(&str, bool) -> KmsConfig) {
+    for (base_url, strict, accepted) in ENDPOINT_CASES {
+        match KmsClient::from_config(build(base_url, strict)) {
+            Ok(_) => assert!(accepted, "{base_url} (strict: {strict}) must be rejected"),
+            Err(crate::KmsError::Config(message)) => {
+                assert!(!accepted, "{base_url} (strict: {strict}): {message}");
+                assert!(message.contains("must use https"), "{message}");
+            }
+            Err(other) => panic!("unexpected error for {base_url}: {other}"),
+        }
+    }
+}
+
+/// Redirects every request to a path that would serve a usable key.
+#[cfg(any(feature = "kms-gcp", feature = "kms-azure"))]
+fn redirecting_endpoint(followed: &Arc<AtomicUsize>) -> MockEndpoint {
+    let followed = Arc::clone(followed);
+    MockEndpoint::start(move |_method, url, _body| {
+        if url == "/redirected" {
+            followed.fetch_add(1, Ordering::SeqCst);
+            let public = SigningKey::from_bytes(&[44u8; 32]).verifying_key();
+            return json_response(&serde_json::json!({
+                "public_key": STANDARD.encode(public.as_bytes()),
+            }));
+        }
+        Response::from_string("moved")
+            .with_status_code(307)
+            .with_header(Header::from_bytes("location", "/redirected").unwrap())
+    })
+}
+
+#[cfg(feature = "kms-azure")]
+fn azure_remote_config(
+    base_url: String,
+    public_key: Option<String>,
+    kid: Option<String>,
+) -> KmsConfig {
+    let mut config = empty_config();
+    config.azure = Some(AzureBackendConfig {
+        base_url,
+        access_token: None,
+        max_retries: 0,
+        retry_backoff_ms: 1,
+        keys: vec![AzureKeyConfig {
+            key_id: "azure-remote".into(),
+            resource: Some("keys/demo/123".into()),
+            key_name: None,
+            key_version: None,
+            public_key,
+            kid,
+            local_private_key: None,
+        }],
+    });
+    config
+}
+
+#[cfg(feature = "kms-azure")]
+#[test]
+fn azure_known_key_and_kid_cannot_be_replaced_by_responses() {
+    let trusted = SigningKey::from_bytes(&[41u8; 32]);
+    let rogue = SigningKey::from_bytes(&[42u8; 32]);
+    let endpoint = substituting_endpoint(&trusted, &rogue);
+    let verifying = trusted.verifying_key();
+    let descriptor = KeyDescriptor::new(BackendLocator::new(BackendKind::Azure, "azure-remote"));
+    for pinned in [true, false] {
+        for kid in [None, Some("ops-kid")] {
+            let config = azure_remote_config(
+                endpoint.base_url(),
+                pinned.then(|| STANDARD.encode(verifying.as_bytes())),
+                kid.map(str::to_owned),
+            );
+            let client = KmsClient::from_config(config).expect("client");
+            let expected_kid = kid.map_or_else(|| compute_kid(verifying.as_bytes()), str::to_owned);
+            assert_remote_identity_is_stable(&client, &descriptor, &verifying, &expected_kid);
+        }
+    }
+    endpoint.finish();
+}
+
+#[cfg(feature = "kms-azure")]
+#[test]
+fn azure_endpoint_must_be_https_or_loopback_outside_strict_mode() {
+    let verifying = SigningKey::from_bytes(&[43u8; 32]).verifying_key();
+    let pin = STANDARD.encode(verifying.as_bytes());
+    assert_endpoint_policy(|base_url, strict| {
+        azure_remote_config(base_url.to_owned(), Some(pin.clone()), None).with_strict(strict)
+    });
+}
+
+#[cfg(feature = "kms-azure")]
+#[test]
+fn azure_does_not_follow_redirects() {
+    let followed = Arc::new(AtomicUsize::new(0));
+    let endpoint = redirecting_endpoint(&followed);
+    let config = azure_remote_config(endpoint.base_url(), None, None);
+    let client = KmsClient::from_config(config).expect("client");
+    let descriptor = KeyDescriptor::new(BackendLocator::new(BackendKind::Azure, "azure-remote"));
+    assert!(matches!(
+        client.public_ed25519(&descriptor),
+        Err(crate::KmsError::BackendUnavailable { .. })
+    ));
+    assert!(client.sign_ed25519(&descriptor, b"payload").is_err());
+    endpoint.finish();
+    assert_eq!(followed.load(Ordering::SeqCst), 0);
+}
+
+#[cfg(feature = "kms-gcp")]
+fn gcp_remote_config(
+    base_url: String,
+    public_key: Option<String>,
+    kid: Option<String>,
+) -> KmsConfig {
+    let mut config = empty_config();
+    config.gcp = Some(GcpBackendConfig {
+        base_url,
+        access_token: None,
+        max_retries: 0,
+        retry_backoff_ms: 1,
+        keys: vec![GcpKeyConfig {
+            key_id: "gcp-key".into(),
+            resource: Some("projects/demo/cryptoKeys/key/cryptoKeyVersions/1".into()),
+            public_key,
+            kid,
+        }],
+    });
+    config
+}
+
+#[cfg(feature = "kms-gcp")]
+#[test]
+fn gcp_known_key_and_kid_cannot_be_replaced_by_responses() {
+    let trusted = SigningKey::from_bytes(&[51u8; 32]);
+    let rogue = SigningKey::from_bytes(&[52u8; 32]);
+    let endpoint = substituting_endpoint(&trusted, &rogue);
+    let verifying = trusted.verifying_key();
+    let descriptor = KeyDescriptor::new(BackendLocator::new(BackendKind::Gcp, "gcp-key"));
+    for pinned in [true, false] {
+        for kid in [None, Some("ops-kid")] {
+            let config = gcp_remote_config(
+                endpoint.base_url(),
+                pinned.then(|| STANDARD.encode(verifying.as_bytes())),
+                kid.map(str::to_owned),
+            );
+            let client = KmsClient::from_config(config).expect("client");
+            let expected_kid = kid.map_or_else(|| compute_kid(verifying.as_bytes()), str::to_owned);
+            assert_remote_identity_is_stable(&client, &descriptor, &verifying, &expected_kid);
+        }
+    }
+    endpoint.finish();
+}
+
+#[cfg(feature = "kms-gcp")]
+#[test]
+fn gcp_endpoint_must_be_https_or_loopback_outside_strict_mode() {
+    let verifying = SigningKey::from_bytes(&[53u8; 32]).verifying_key();
+    let pin = STANDARD.encode(verifying.as_bytes());
+    assert_endpoint_policy(|base_url, strict| {
+        gcp_remote_config(base_url.to_owned(), Some(pin.clone()), None).with_strict(strict)
+    });
+}
+
+#[cfg(feature = "kms-gcp")]
+#[test]
+fn gcp_does_not_follow_redirects() {
+    let followed = Arc::new(AtomicUsize::new(0));
+    let endpoint = redirecting_endpoint(&followed);
+    let config = gcp_remote_config(endpoint.base_url(), None, None);
+    let client = KmsClient::from_config(config).expect("client");
+    let descriptor = KeyDescriptor::new(BackendLocator::new(BackendKind::Gcp, "gcp-key"));
+    assert!(matches!(
+        client.public_ed25519(&descriptor),
+        Err(crate::KmsError::BackendUnavailable { .. })
+    ));
+    assert!(client.sign_ed25519(&descriptor, b"payload").is_err());
+    endpoint.finish();
+    assert_eq!(followed.load(Ordering::SeqCst), 0);
+}
+
+#[cfg(feature = "kms-gcp")]
+#[test]
+fn gcp_strict_mode_requires_a_public_key_pin() {
+    let verifying = SigningKey::from_bytes(&[54u8; 32]).verifying_key();
+    let unpinned = gcp_remote_config("https://gcp.example".into(), None, Some("ops-kid".into()));
+    match KmsClient::from_config(unpinned.with_strict(true)) {
+        Err(crate::KmsError::Config(message)) => {
+            assert!(message.contains("requires public_key"), "{message}");
+        }
+        Err(other) => panic!("unexpected error: {other}"),
+        Ok(_) => panic!("strict mode must require a public key pin"),
+    }
+
+    // A pinned key is served from configuration without contacting the endpoint.
+    let pinned = gcp_remote_config(
+        "https://gcp.example".into(),
+        Some(STANDARD.encode(verifying.as_bytes())),
+        None,
+    );
+    let client = KmsClient::from_config(pinned.with_strict(true)).expect("pinned strict client");
+    let descriptor = KeyDescriptor::new(BackendLocator::new(BackendKind::Gcp, "gcp-key"));
+    assert_eq!(
+        client.public_ed25519(&descriptor).expect("pinned public"),
+        verifying.to_bytes()
+    );
+    assert_eq!(
+        client.key_kid(&descriptor).expect("pinned kid"),
+        compute_kid(verifying.as_bytes())
+    );
+}
+
 #[cfg(feature = "kms-pkcs11")]
 static PKCS11_WRAP_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -1095,6 +1439,52 @@ fn dedicated_seed_purpose_survives_local_store_roundtrip() {
             Err(crate::KmsError::Config(_))
         ));
     }
+}
+
+#[test]
+fn local_store_rejects_public_key_not_derived_from_seed() {
+    let load = |entry: serde_json::Value| {
+        let metadata = BackupMetadata::new(OffsetDateTime::UNIX_EPOCH, vec!["signing".into()], 2);
+        let doc = serde_json::json!({"version": 2, "keys": [entry]});
+        let key = [9_u8; 32];
+        let backup =
+            EncryptedBackup::seal(&serde_json::to_vec(&doc).unwrap(), &key, metadata).unwrap();
+        LocalBackend::from_encrypted_bytes(&backup.to_bytes().unwrap(), &key)
+    };
+    let own = SigningKey::from_bytes(&[7; 32]).verifying_key();
+    let foreign = SigningKey::from_bytes(&[8; 32]).verifying_key();
+    let entry = |public: &VerifyingKey| {
+        serde_json::json!({
+            "id": "signing",
+            "purpose": "ed25519-sign",
+            "material": STANDARD.encode([7_u8; 32]),
+            "public_key": STANDARD.encode(public.to_bytes()),
+        })
+    };
+    assert!(load(entry(&own)).is_ok());
+    assert!(matches!(
+        load(entry(&foreign)),
+        Err(crate::KmsError::Config(message))
+            if message == "public key for signing does not match its signing seed"
+    ));
+
+    let historical = |public: &VerifyingKey| {
+        let mut value = entry(&own);
+        value["metadata"] = serde_json::json!({
+            "previous_versions": [{
+                "kid": "previous",
+                "public_key": STANDARD.encode(public.to_bytes()),
+                "seed": STANDARD.encode([8_u8; 32]),
+            }]
+        });
+        value
+    };
+    assert!(load(historical(&foreign)).is_ok());
+    assert!(matches!(
+        load(historical(&own)),
+        Err(crate::KmsError::Config(message))
+            if message == "historical public key for signing does not match its signing seed"
+    ));
 }
 
 #[test]
@@ -2125,4 +2515,273 @@ fn provisioned_generation_one_packets_open_after_generation_two() {
     assert_eq!(new_plain.unwrap(), b"second");
     assert!(open_managed_packet(&client, &scope!(gen2), &read!(&old_packet)).is_err());
     assert!(open_managed_packet(&client, &scope!(gen1), &read!(&new_packet)).is_err());
+}
+
+/// A sealed store with two signing keys: `alpha` needs both of its signers, `beta` its one.
+fn two_policy_store(store_key: &[u8; 32], alpha: [&SigningKey; 2], beta: &SigningKey) -> Vec<u8> {
+    let signer = |id: &str, key: &SigningKey| {
+        serde_json::json!({
+            "id": id, "public_key": STANDARD.encode(key.verifying_key().to_bytes())
+        })
+    };
+    let document = serde_json::json!({
+        "version": 2,
+        "keys": [
+            {
+                "id": "alpha", "purpose": "ed25519-sign", "material": STANDARD.encode([64u8; 32]),
+                "metadata": { "approvals": {
+                    "required": 2,
+                    "signers": [signer("alpha-one", alpha[0]), signer("alpha-two", alpha[1])],
+                } },
+            },
+            {
+                "id": "beta", "purpose": "ed25519-sign", "material": STANDARD.encode([65u8; 32]),
+                "metadata": { "approvals": { "required": 1, "signers": [signer("beta", beta)] } },
+            },
+        ]
+    });
+    let metadata = BackupMetadata::new(
+        OffsetDateTime::UNIX_EPOCH,
+        vec!["alpha".into(), "beta".into()],
+        2,
+    );
+    EncryptedBackup::seal(&serde_json::to_vec(&document).unwrap(), store_key, metadata)
+        .unwrap()
+        .to_bytes()
+        .unwrap()
+}
+
+#[test]
+fn store_wide_approval_needs_the_quorum_of_every_key() {
+    use crate::{ApprovalBundle, ApprovalSignature, BOUND_LOCAL_BACKUP_OPERATION};
+
+    let alpha_one = SigningKey::from_bytes(&[61; 32]);
+    let alpha_two = SigningKey::from_bytes(&[62; 32]);
+    let beta = SigningKey::from_bytes(&[63; 32]);
+    let store_key = [66u8; 32];
+    let sealed = two_policy_store(&store_key, [&alpha_one, &alpha_two], &beta);
+    let mut file = NamedTempFile::new().unwrap();
+    file.write_all(&sealed).unwrap();
+    file.flush().unwrap();
+    let client =
+        KmsClient::from_config(KmsConfig::local_only_with_key(file.path(), &store_key).unwrap())
+            .unwrap();
+
+    let all = [
+        ("alpha-one", &alpha_one),
+        ("beta", &beta),
+        ("alpha-two", &alpha_two),
+    ];
+    // One of alpha's two signers together with beta's signer reaches the highest
+    // threshold over the union of all signers, but not alpha's own two-of-two policy.
+    let borrowed = [("beta", &beta), ("alpha-one", &alpha_one)];
+    // Alpha's full quorum does not speak for beta's key either.
+    let alpha_only = [("alpha-one", &alpha_one), ("alpha-two", &alpha_two)];
+    let bundle = |operation: &str, message: &[u8], signers: &[(&str, &SigningKey)]| {
+        ApprovalBundle::new(
+            operation,
+            signers
+                .iter()
+                .map(|(id, key)| ApprovalSignature::new(*id, key.sign(message).to_bytes().to_vec()))
+                .collect(),
+            None,
+        )
+    };
+    let refused =
+        |result: crate::Result<Vec<u8>>| matches!(result, Err(crate::KmsError::Approval(_)));
+
+    let customer_key = [67u8; 32];
+    let backup_message = b"kms.backup.local-store:local-store";
+    let backup = |signers: &[(&str, &SigningKey)]| {
+        client.export_local_backup_with_approvals(
+            &customer_key,
+            &bundle("kms.backup.local-store", backup_message, signers),
+        )
+    };
+    assert!(refused(backup(&borrowed)));
+    assert!(refused(backup(&alpha_only)));
+    let exported = backup(&all).expect("every key's quorum approved the backup");
+
+    let expires_at = OffsetDateTime::now_utc().unix_timestamp() + 120;
+    let bound_message = crate::bound_local_backup_message(&sealed, &customer_key, expires_at);
+    let bound = |signers: &[(&str, &SigningKey)]| {
+        KmsClient::export_local_backup_bound(
+            &sealed,
+            &store_key,
+            &customer_key,
+            expires_at,
+            &bundle(BOUND_LOCAL_BACKUP_OPERATION, &bound_message, signers),
+        )
+    };
+    assert!(refused(bound(&borrowed)));
+    assert!(refused(bound(&alpha_only)));
+    bound(&all).expect("every key's quorum approved the bound backup");
+
+    let restore_message = b"kms.restore.local-store:local-store";
+    let restore = |signers: &[(&str, &SigningKey)]| {
+        client.restore_local_backup_with_approvals(
+            &exported,
+            &customer_key,
+            &bundle("kms.restore.local-store", restore_message, signers),
+        )
+    };
+    assert!(matches!(
+        restore(&borrowed),
+        Err(crate::KmsError::Approval(_))
+    ));
+    assert!(matches!(
+        restore(&alpha_only),
+        Err(crate::KmsError::Approval(_))
+    ));
+    restore(&all).expect("every key's quorum approved the restore");
+}
+
+#[test]
+fn rotation_policy_rejects_durations_that_cannot_be_scheduled() {
+    use crate::rotation::{RotationPolicy, RotationPolicyConfig};
+
+    let policy = |expires_after_seconds: u64, grace_period_seconds: Option<u64>| {
+        RotationPolicy::from_config(&RotationPolicyConfig {
+            auto_rotate: false,
+            expires_after_seconds,
+            grace_period_seconds,
+        })
+    };
+    let far = u64::try_from(i64::MAX).expect("fits");
+    assert!(matches!(
+        policy(far, None),
+        Err(crate::KmsError::Rotation(_))
+    ));
+    assert!(matches!(
+        policy(3_600, Some(far)),
+        Err(crate::KmsError::Rotation(_))
+    ));
+
+    // A stored creation time close to the end of the calendar must not panic either:
+    // the deadline counts as already passed.
+    let hour = policy(3_600, Some(60)).expect("ordinary policy");
+    let end_of_calendar = time::PrimitiveDateTime::MAX.assume_utc();
+    assert_eq!(
+        hour.compute_expiration(end_of_calendar),
+        OffsetDateTime::UNIX_EPOCH
+    );
+    assert_eq!(
+        hour.compute_grace_deadline(end_of_calendar),
+        OffsetDateTime::UNIX_EPOCH
+    );
+    assert!(hour.is_expired(end_of_calendar, OffsetDateTime::now_utc()));
+    let created = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("timestamp");
+    assert_eq!(
+        hour.compute_expiration(created).unix_timestamp(),
+        1_700_003_600
+    );
+}
+
+#[cfg(feature = "kms-pkcs11")]
+fn pkcs11_governed_client(
+    wrap_key: &[u8; 32],
+    seed: &[u8; 32],
+    approver: &SigningKey,
+    auto_rotate: bool,
+) -> KmsClient {
+    use crate::approval::{ApprovalPolicyConfig, ApprovalSignerConfig};
+    use crate::rotation::RotationPolicyConfig;
+
+    let mut config =
+        software_pkcs11_config("pkcs-key", wrapped_pkcs11_seed(wrap_key, seed, "pkcs-key"));
+    let key = &mut config.pkcs11.as_mut().expect("configured").keys[0];
+    key.rotation = Some(RotationPolicyConfig {
+        auto_rotate,
+        expires_after_seconds: 1,
+        grace_period_seconds: None,
+    });
+    key.approvals = Some(ApprovalPolicyConfig {
+        required: 1,
+        signers: vec![ApprovalSignerConfig {
+            id: "approver".into(),
+            public_key: STANDARD.encode(approver.verifying_key().to_bytes()),
+        }],
+    });
+    KmsClient::from_config(config).expect("client")
+}
+
+#[cfg(feature = "kms-pkcs11")]
+#[test]
+fn pkcs11_expiry_alone_does_not_rotate_the_key() {
+    let wrap_key = [7u8; 32];
+    let _env = Pkcs11WrapEnv::install(&STANDARD.encode(wrap_key));
+    let seed = [31u8; 32];
+    let original = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+    let approver = SigningKey::from_bytes(&[32u8; 32]);
+    let descriptor = KeyDescriptor::new(BackendLocator::new(BackendKind::Pkcs11, "pkcs-key"));
+    let manual = pkcs11_governed_client(&wrap_key, &seed, &approver, false);
+    let automatic = pkcs11_governed_client(&wrap_key, &seed, &approver, true);
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
+
+    // Both keys are past their expiry. Only the one that asked for automatic rotation
+    // is replaced when it signs.
+    manual.sign_ed25519(&descriptor, b"payload").expect("sign");
+    assert_eq!(
+        manual.public_ed25519(&descriptor).expect("public"),
+        original
+    );
+    automatic
+        .sign_ed25519(&descriptor, b"payload")
+        .expect("sign");
+    assert_ne!(
+        automatic.public_ed25519(&descriptor).expect("public"),
+        original
+    );
+}
+
+#[cfg(feature = "kms-pkcs11")]
+#[test]
+fn pkcs11_rotation_needs_an_approval_signed_for_rotation() {
+    use crate::{ApprovalBundle, ApprovalSignature};
+
+    let wrap_key = [7u8; 32];
+    let _env = Pkcs11WrapEnv::install(&STANDARD.encode(wrap_key));
+    let seed = [33u8; 32];
+    let original = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+    let approver = SigningKey::from_bytes(&[34u8; 32]);
+    let locator = BackendLocator::new(BackendKind::Pkcs11, "pkcs-key");
+    let descriptor = KeyDescriptor::new(locator.clone());
+    let client = pkcs11_governed_client(&wrap_key, &seed, &approver, false);
+
+    let approval = |operation: &str, signed_operation: &str| {
+        let message = format!("{signed_operation}:pkcs-key");
+        ApprovalBundle::new(
+            operation,
+            vec![ApprovalSignature::new(
+                "approver",
+                approver.sign(message.as_bytes()).to_bytes().to_vec(),
+            )],
+            None,
+        )
+    };
+    // An approval that was signed for another operation does not authorise a rotation,
+    // whether it is presented as it is or relabelled as a rotation.
+    for bundle in [
+        approval("kms.backup.local-store", "kms.backup.local-store"),
+        approval("kms.rotate-ed25519", "kms.backup.local-store"),
+    ] {
+        assert!(matches!(
+            client.rotate_ed25519_with_approvals(&locator, &bundle),
+            Err(crate::KmsError::Approval(_))
+        ));
+    }
+    assert_eq!(
+        client.public_ed25519(&descriptor).expect("public"),
+        original
+    );
+    client
+        .rotate_ed25519_with_approvals(
+            &locator,
+            &approval("kms.rotate-ed25519", "kms.rotate-ed25519"),
+        )
+        .expect("approved rotation");
+    assert_ne!(
+        client.public_ed25519(&descriptor).expect("public"),
+        original
+    );
 }

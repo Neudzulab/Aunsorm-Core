@@ -1,7 +1,7 @@
 #![allow(clippy::module_name_repetitions)]
 
 use std::borrow::ToOwned;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::convert::{Infallible, TryFrom};
 use std::fmt;
 use std::future::Future;
@@ -18,9 +18,11 @@ use ed25519_dalek::{Signature as Ed25519Signature, VerifyingKey as Ed25519Verify
 use p256::ecdsa::{Signature as P256Signature, VerifyingKey as P256VerifyingKey};
 use pem::Pem;
 use rand_core::RngCore;
+use rcgen::string::Ia5String;
 use rcgen::{
-    BasicConstraints, CertificateParams, CertificateSigningRequestParams, DnType,
-    ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, SerialNumber, PKCS_ED25519,
+    BasicConstraints, CertificateParams, CertificateSigningRequestParams, DistinguishedName,
+    DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, SanType, SerialNumber,
+    PKCS_ED25519,
 };
 use rsa::pkcs1v15::{Signature as RsaSignature, VerifyingKey as RsaVerifyingKey};
 use rsa::{BigUint, RsaPublicKey};
@@ -449,6 +451,7 @@ impl AcmeService {
 
         let identifiers = convert_identifiers(&identifier_payloads)?;
         let now = OffsetDateTime::now_utc();
+        effective_validity(now, not_before, not_after)?;
         let expires = now + ORDER_EXPIRATION;
         let order_id = format!(
             "ord-{:016x}",
@@ -630,7 +633,7 @@ impl AcmeService {
             })?;
         let csr_identifiers = collect_csr_identifiers(&csr)?;
 
-        let (response, not_before, not_after) = {
+        let (response, not_before, not_after, identifiers) = {
             let mut orders = self.orders.lock().await;
             let order = orders
                 .get_mut(order_id)
@@ -656,11 +659,17 @@ impl AcmeService {
             let not_before = order.not_before;
             let not_after = order.not_after;
             let response = order.to_response();
-            (response, not_before, not_after)
+            (response, not_before, not_after, order.identifiers.clone())
         };
 
-        self.issue_certificate_if_needed(order_id, &mut signing_request, not_before, not_after)
-            .await?;
+        self.issue_certificate_if_needed(
+            order_id,
+            &mut signing_request,
+            &identifiers,
+            not_before,
+            not_after,
+        )
+        .await?;
 
         Ok(FinalizeOrderOutcome {
             response,
@@ -672,6 +681,7 @@ impl AcmeService {
         &self,
         order_id: &str,
         csr: &mut CertificateSigningRequestParams,
+        identifiers: &[OrderIdentifier],
         not_before: Option<OffsetDateTime>,
         not_after: Option<OffsetDateTime>,
     ) -> Result<(), AcmeProblem> {
@@ -679,41 +689,43 @@ impl AcmeService {
             return Ok(());
         }
 
-        let now = OffsetDateTime::now_utc();
-        let start = not_before.unwrap_or(now - Duration::hours(1));
-        let end = not_after.unwrap_or(now + Duration::days(90));
+        let (start, end) = effective_validity(OffsetDateTime::now_utc(), not_before, not_after)?;
         csr.params.not_before = start;
         csr.params.not_after = end;
-        csr.params.is_ca = IsCa::NoCa;
 
-        if !csr
-            .params
-            .key_usages
+        // Sertifikanın içeriğini CSR değil order belirler; CSR'dan yalnız açık anahtar
+        // alınır. Aksi halde istekte bulunan keyCertSign, başka EKU'lar, doğrulanmamış
+        // bir özne adı ya da order dışı adları kendi sertifikasına yazdırabilirdi.
+        csr.params.is_ca = IsCa::ExplicitNoCa;
+        csr.params.name_constraints = None;
+        csr.params.custom_extensions = Vec::new();
+        csr.params.crl_distribution_points = Vec::new();
+        csr.params.key_usages = vec![
+            KeyUsagePurpose::DigitalSignature,
+            KeyUsagePurpose::KeyEncipherment,
+        ];
+        csr.params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        csr.params.subject_alt_names = identifiers
             .iter()
-            .any(|usage| matches!(usage, KeyUsagePurpose::DigitalSignature))
-        {
-            csr.params
-                .key_usages
-                .push(KeyUsagePurpose::DigitalSignature);
-        }
-        if !csr
-            .params
-            .key_usages
-            .iter()
-            .any(|usage| matches!(usage, KeyUsagePurpose::KeyEncipherment))
-        {
-            csr.params.key_usages.push(KeyUsagePurpose::KeyEncipherment);
-        }
-        if !csr
-            .params
-            .extended_key_usages
-            .iter()
-            .any(|usage| matches!(usage, ExtendedKeyUsagePurpose::ServerAuth))
-        {
-            csr.params
-                .extended_key_usages
-                .push(ExtendedKeyUsagePurpose::ServerAuth);
-        }
+            .map(|identifier| match identifier {
+                OrderIdentifier::Dns(value) => Ia5String::try_from(value.as_str())
+                    .map(SanType::DnsName)
+                    .map_err(|err| {
+                        AcmeProblem::malformed(format!("Identifier sertifikaya yazılamıyor: {err}"))
+                    }),
+                OrderIdentifier::Ip(address) => Ok(SanType::IpAddress(*address)),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut subject = DistinguishedName::new();
+        subject.push(
+            DnType::CommonName,
+            identifiers
+                .first()
+                .map(|identifier| identifier.value().into_owned())
+                .filter(|name| name.len() <= MAX_COMMON_NAME_BYTES)
+                .unwrap_or_else(|| "Aunsorm ACME certificate".to_owned()),
+        );
+        csr.params.distinguished_name = subject;
         csr.params.use_authority_key_identifier_extension = true;
         csr.params.serial_number = Some(random_serial_number());
 
@@ -1092,9 +1104,15 @@ impl AcmeEndpoints {
     }
 }
 
+/// Aynı anda geçerli olabilecek nonce sayısı. `newNonce` kimlik doğrulaması
+/// istemediği için sınırsız birikim belleği tüketirdi; sınır aşılınca en eski
+/// nonce geçersiz olur ve istemci `badNonce` yanıtıyla yenisini alır.
+const MAX_OUTSTANDING_NONCES: usize = 16_384;
+
 #[derive(Debug, Default)]
 struct NonceState {
     minted: HashSet<String>,
+    issued_order: VecDeque<String>,
     rng: AunsormNativeRng,
 }
 
@@ -1105,6 +1123,12 @@ impl NonceState {
             self.rng.fill_bytes(&mut bytes);
             let value = URL_SAFE_NO_PAD.encode(bytes);
             if self.minted.insert(value.clone()) {
+                self.issued_order.push_back(value.clone());
+                while self.issued_order.len() > MAX_OUTSTANDING_NONCES {
+                    if let Some(oldest) = self.issued_order.pop_front() {
+                        self.minted.remove(&oldest);
+                    }
+                }
                 return value;
             }
         }
@@ -1750,7 +1774,11 @@ fn collect_csr_identifiers(
                             let ip = parse_csr_ip_address(raw)?;
                             identifiers.ips.insert(ip);
                         }
-                        _ => {}
+                        _ => {
+                            return Err(AcmeProblem::malformed(
+                                "CSR SubjectAltName yalnız DNS ve IP girdileri içerebilir",
+                            ));
+                        }
                     }
                 }
             }
@@ -1789,7 +1817,57 @@ fn ensure_identifiers_covered(
         }
     }
 
+    // RFC 8555 §7.4: CSR, order ile birebir aynı identifier kümesini taşımalıdır.
+    let extra_dns = csr_identifiers.dns.iter().find(|name| {
+        !order_identifiers
+            .iter()
+            .any(|identifier| matches!(identifier, OrderIdentifier::Dns(value) if value == *name))
+    });
+    if let Some(name) = extra_dns {
+        return Err(AcmeProblem::malformed(format!(
+            "CSR, order kapsamında olmayan {name} adını içeriyor"
+        )));
+    }
+    let extra_ip = csr_identifiers.ips.iter().find(|address| {
+        !order_identifiers
+            .iter()
+            .any(|identifier| matches!(identifier, OrderIdentifier::Ip(value) if value == *address))
+    });
+    if let Some(address) = extra_ip {
+        return Err(AcmeProblem::malformed(format!(
+            "CSR, order kapsamında olmayan {address} adresini içeriyor"
+        )));
+    }
+
     Ok(())
+}
+
+/// X.520 `ub-common-name`: commonName en fazla 64 karakter olabilir.
+const MAX_COMMON_NAME_BYTES: usize = 64;
+/// Verilen sertifikaların en uzun ömrü.
+const MAX_CERTIFICATE_LIFETIME: Duration = Duration::days(90);
+/// Saat kaymasını karşılamak için izin verilen geriye tarihleme.
+const MAX_CERTIFICATE_BACKDATE: Duration = Duration::hours(1);
+
+/// İstenen geçerlilik aralığını politika sınırlarına oturtur.
+///
+/// İstemci `notBefore`/`notAfter` değerlerini kendisi seçer; sınır olmadan onlarca
+/// yıllık ya da geçmişe tarihli sertifika isteyebilirdi.
+fn effective_validity(
+    now: OffsetDateTime,
+    not_before: Option<OffsetDateTime>,
+    not_after: Option<OffsetDateTime>,
+) -> Result<(OffsetDateTime, OffsetDateTime), AcmeProblem> {
+    let earliest = now - MAX_CERTIFICATE_BACKDATE;
+    let latest = now + MAX_CERTIFICATE_LIFETIME;
+    let start = not_before.map_or(earliest, |value| value.max(earliest));
+    let end = not_after.map_or(latest, |value| value.min(latest));
+    if end <= start {
+        return Err(AcmeProblem::malformed(
+            "İstenen geçerlilik aralığı izin verilen sınırların dışında",
+        ));
+    }
+    Ok((start, end))
 }
 
 fn normalize_dns_name(value: &str) -> String {
@@ -1933,4 +2011,59 @@ fn compute_thumbprint(entries: &[(&str, &str)]) -> String {
 
 fn decode_base64(value: &str) -> Result<Vec<u8>, base64::DecodeError> {
     URL_SAFE_NO_PAD.decode(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{effective_validity, NonceState, MAX_OUTSTANDING_NONCES};
+    use aunsorm_acme::ReplayNonce;
+    use time::{Duration, OffsetDateTime};
+
+    #[test]
+    fn outstanding_nonces_are_bounded_and_the_oldest_expire_first() {
+        let mut state = NonceState::default();
+        let first = state.issue();
+        let second = state.issue();
+        for _ in 2..MAX_OUTSTANDING_NONCES {
+            state.issue();
+        }
+        assert_eq!(state.minted.len(), MAX_OUTSTANDING_NONCES);
+
+        let newest = state.issue();
+        assert_eq!(state.minted.len(), MAX_OUTSTANDING_NONCES);
+        assert_eq!(state.issued_order.len(), MAX_OUTSTANDING_NONCES);
+        assert!(!state.consume(&ReplayNonce::parse(first).expect("nonce")));
+        assert!(state.consume(&ReplayNonce::parse(second.clone()).expect("nonce")));
+        assert!(!state.consume(&ReplayNonce::parse(second).expect("nonce")));
+        assert!(state.consume(&ReplayNonce::parse(newest).expect("nonce")));
+    }
+
+    #[test]
+    fn validity_is_clamped_to_policy() {
+        let now = OffsetDateTime::now_utc();
+        let (start, end) = effective_validity(now, None, None).expect("defaults");
+        assert_eq!(start, now - Duration::hours(1));
+        assert_eq!(end, now + Duration::days(90));
+
+        let (start, end) = effective_validity(
+            now,
+            Some(now - Duration::days(3650)),
+            Some(now + Duration::days(3650)),
+        )
+        .expect("clamped");
+        assert_eq!(start, now - Duration::hours(1));
+        assert_eq!(end, now + Duration::days(90));
+
+        let (start, end) = effective_validity(
+            now,
+            Some(now + Duration::days(1)),
+            Some(now + Duration::days(30)),
+        )
+        .expect("inside policy");
+        assert_eq!(start, now + Duration::days(1));
+        assert_eq!(end, now + Duration::days(30));
+
+        assert!(effective_validity(now, None, Some(now - Duration::days(1))).is_err());
+        assert!(effective_validity(now, Some(now + Duration::days(91)), None).is_err());
+    }
 }

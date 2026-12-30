@@ -84,6 +84,62 @@ pub fn exists(path: &Path) -> io::Result<bool> {
     }
 }
 
+/// Take the exclusive advisory lock that serializes load-modify-store cycles
+/// on one snapshot across processes. Dropping the returned handle releases it.
+///
+/// The snapshot is replaced on every update, so the lock lives in a separate
+/// file next to it. That file is never removed.
+pub fn lock(path: &Path) -> io::Result<fs::File> {
+    exists(path)?;
+    // The lock file can be the first entry of new directories. A later
+    // snapshot write finds them already present, so synchronize them here.
+    #[cfg(target_os = "linux")]
+    let sync_paths = publication_directories(
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new(".")),
+    )?;
+    ensure_parent_dir(path)?;
+
+    let mut lock_name = path.as_os_str().to_owned();
+    lock_name.push(".lock");
+    let lock_path = Path::new(&lock_name);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        options.mode(0o600);
+    }
+    let file = options.open(lock_path)?;
+    #[cfg(target_os = "linux")]
+    for directory in sync_paths {
+        fs::File::open(directory)?.sync_all()?;
+    }
+    file.lock()?;
+
+    // A lock on a replaced or linked file would not exclude other holders.
+    let named = fs::symlink_metadata(lock_path)?;
+    if !named.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ratchet state lock requires a regular file that is not a link",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        let locked = file.metadata()?;
+        if (named.dev(), named.ino()) != (locked.dev(), locked.ino()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ratchet state lock changed while locking",
+            ));
+        }
+    }
+    Ok(file)
+}
+
 pub fn write<T: Serialize>(path: &Path, value: &T, mode: SnapshotWrite) -> CliResult<()> {
     write_with(path, mode, |file| {
         serde_json::to_writer_pretty(file, value)?;
@@ -302,6 +358,28 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("legacy mode");
         write(&path, &json!({"message_no": 1}), SnapshotWrite::Replace).expect("replace");
         assert_eq!(fs::metadata(&path).expect("metadata").mode() & 0o077, 0);
+    }
+
+    #[test]
+    fn lock_excludes_other_holders_until_it_is_dropped() {
+        let dir = tempfile::tempdir().expect("test directory");
+        let path = dir.path().join("nested").join("state.json");
+        let held = lock(&path).expect("first lock");
+        // The lock file is not a snapshot and does not stand in the way of one.
+        assert!(!exists(&path).expect("no snapshot yet"));
+        write(&path, &json!({"message_no": 0}), SnapshotWrite::Create).expect("create");
+
+        let other = fs::OpenOptions::new()
+            .write(true)
+            .open(dir.path().join("nested").join("state.json.lock"))
+            .expect("lock file");
+        let contended = other.try_lock().map_err(io::Error::from);
+        assert!(matches!(contended, Err(error) if error.kind() == io::ErrorKind::WouldBlock));
+        drop(held);
+        other.try_lock().expect("lock after release");
+        drop(other);
+        drop(lock(&path).expect("lock again"));
+        assert!(exists(&path).expect("snapshot"));
     }
 
     #[cfg(unix)]

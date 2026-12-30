@@ -32,7 +32,7 @@ pub const INTERNAL_SECRET_HEADER: &str = "x-aunsorm-internal-secret";
 const MIN_INTERNAL_SECRET_LEN: usize = 24;
 
 /// Her zaman korunan yol önekleri (`/v1` öneki olsun olmasın).
-const DEFAULT_PROTECTED_PREFIXES: [&str; 12] = [
+const DEFAULT_PROTECTED_PREFIXES: [&str; 13] = [
     "/security/generate-media-token",
     "/sessions",
     "/sfu/context",
@@ -48,6 +48,8 @@ const DEFAULT_PROTECTED_PREFIXES: [&str; 12] = [
     "/id",
     "/random",
     "/oauth/introspect",
+    // Sunucu, çağıranın verdiği adrese bağlanıp yanıtı geri verir.
+    "/validate",
 ];
 
 /// Servis doğrulama yapılandırması.
@@ -170,6 +172,14 @@ pub fn authorize(
     let claims = verifier
         .verify(token, &options)
         .map_err(|_| ApiError::unauthorized("servis tokenı geçersiz"))?;
+    // Doğrulama durumsuzdur; bu örnekte iptal edilmiş bir token yine de reddedilir.
+    if claims
+        .jwt_id
+        .as_deref()
+        .is_some_and(|jti| state.is_access_token_revoked(jti, std::time::SystemTime::now()))
+    {
+        return Err(ApiError::unauthorized("servis tokenı iptal edilmiş"));
+    }
 
     let claim = |name: &str| claims.extras.get(name).and_then(Value::as_str);
     let is_service_role = claim("role") == Some(DEFAULT_SERVICE_ROLE);
@@ -246,6 +256,8 @@ mod tests {
             "/id/generate",
             "/v1/random/number",
             "/oauth/introspect",
+            "/validate/endpoint",
+            "/v1/validate/endpoint",
         ] {
             assert!(is_protected_path(path, &extra), "{path}");
         }

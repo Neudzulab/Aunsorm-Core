@@ -102,6 +102,13 @@ impl Drop for StepSecret {
 }
 
 /// Oturum anahtarı ratchet'i; deterministik fakat ileri gizlilik sağlar.
+///
+/// A ratchet is a one-way chain with exactly one sender. Its keys and nonces
+/// depend only on the root key, the session identifier and the message
+/// number, so two parties sealing with the same chain, or one party resuming
+/// from an older exported state, reuse a key and nonce pair. Use
+/// [`DuplexRatchet`] for traffic in both directions, and never roll a sending
+/// chain back to an earlier [`SessionRatchetState`].
 pub struct SessionRatchet {
     root_key: Zeroizing<[u8; 32]>,
     session_id: [u8; 16],
@@ -252,8 +259,9 @@ impl SessionRatchet {
         hk.expand(&info_root, &mut next_root)
             .map_err(|_| CoreError::hkdf_length())?;
 
-        // Nonce üretimi deterministik olmalıdır; ancak strict modda daha uzun nonce
-        // çeşitliliği sağlamak için HKDF çıktısına rastgelelik eklenir.
+        // The nonce is fully deterministic in both modes. Strict mode only
+        // selects a separate derivation label; it adds no randomness, so
+        // uniqueness rests on never repeating (root key, message number).
         let mut info_nonce = b"Aunsorm/1.01/nonce".to_vec();
         info_nonce.extend_from_slice(&msg_no.to_be_bytes());
         if self.strict {
@@ -272,9 +280,170 @@ impl SessionRatchet {
     }
 }
 
+const DIRECTION_INITIATOR_TO_RESPONDER: &[u8] = b"Aunsorm/1.01/direction/initiator-to-responder";
+const DIRECTION_RESPONDER_TO_INITIATOR: &[u8] = b"Aunsorm/1.01/direction/responder-to-initiator";
+
+/// Which end of a two-party session a [`DuplexRatchet`] belongs to.
+///
+/// The peers must take opposite roles. By convention the party that opens
+/// the session is the initiator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionRole {
+    /// The party that opens the session.
+    Initiator,
+    /// The party that accepts the session.
+    Responder,
+}
+
+/// Independent sending and receiving chains for one party of a session.
+///
+/// Both chains are derived from the shared root key with a label naming the
+/// direction, so every chain has a single sender and a message sealed by one
+/// peer can never share its key and nonce with a message sealed by the other.
+/// A packet reflected back to its sender fails authentication for the same
+/// reason. Each chain is an ordinary [`SessionRatchet`] and keeps the session
+/// identifier, so it works unchanged with the packet session functions.
+pub struct DuplexRatchet {
+    send: SessionRatchet,
+    recv: SessionRatchet,
+}
+
+impl fmt::Debug for DuplexRatchet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DuplexRatchet")
+            .field("send", &self.send)
+            .field("recv", &self.recv)
+            .finish()
+    }
+}
+
+impl DuplexRatchet {
+    /// Derives the two directional chains of `role` from a shared root key.
+    ///
+    /// # Errors
+    /// Returns an error if a chain root cannot be derived.
+    pub fn new(
+        root_key: [u8; 32],
+        session_id: [u8; 16],
+        strict: bool,
+        role: SessionRole,
+    ) -> Result<Self, CoreError> {
+        let root_key = Zeroizing::new(root_key);
+        let hk = Hkdf::<Sha256>::new(Some(&session_id), root_key.as_ref());
+        let chain = |label: &[u8]| -> Result<SessionRatchet, CoreError> {
+            let mut root = Zeroizing::new([0_u8; 32]);
+            hk.expand(label, root.as_mut())
+                .map_err(|_| CoreError::hkdf_length())?;
+            Ok(SessionRatchet::new(*root, session_id, strict))
+        };
+        let outbound = chain(DIRECTION_INITIATOR_TO_RESPONDER)?;
+        let inbound = chain(DIRECTION_RESPONDER_TO_INITIATOR)?;
+        Ok(match role {
+            SessionRole::Initiator => Self {
+                send: outbound,
+                recv: inbound,
+            },
+            SessionRole::Responder => Self {
+                send: inbound,
+                recv: outbound,
+            },
+        })
+    }
+
+    /// Rebuilds a duplex ratchet from its two separately persisted chains.
+    #[must_use]
+    pub const fn from_parts(send: SessionRatchet, recv: SessionRatchet) -> Self {
+        Self { send, recv }
+    }
+
+    /// Splits the ratchet into its `(send, receive)` chains.
+    #[must_use]
+    pub fn into_parts(self) -> (SessionRatchet, SessionRatchet) {
+        (self.send, self.recv)
+    }
+
+    /// Chain that seals this party's outgoing messages.
+    pub const fn sender(&mut self) -> &mut SessionRatchet {
+        &mut self.send
+    }
+
+    /// Chain that opens the peer's incoming messages.
+    pub const fn receiver(&mut self) -> &mut SessionRatchet {
+        &mut self.recv
+    }
+
+    /// Oturum tanımlayıcısını döndürür.
+    #[must_use]
+    pub const fn session_id(&self) -> [u8; 16] {
+        self.send.session_id()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplex_ratchet_separates_directions() {
+        let root = [9_u8; 32];
+        let session = [4_u8; 16];
+        for strict in [false, true] {
+            let mut initiator =
+                DuplexRatchet::new(root, session, strict, SessionRole::Initiator).expect("duplex");
+            let mut responder =
+                DuplexRatchet::new(root, session, strict, SessionRole::Responder).expect("duplex");
+            let mut shared = SessionRatchet::new(root, session, strict);
+            assert_eq!(initiator.session_id(), session);
+
+            for _ in 0..3 {
+                // Both peers send the message with the same number at once.
+                let from_initiator = initiator.sender().next_step().expect("step");
+                let from_responder = responder.sender().next_step().expect("step");
+                assert_eq!(from_initiator.message_no(), from_responder.message_no());
+                assert_ne!(
+                    from_initiator.message_secret(),
+                    from_responder.message_secret()
+                );
+                assert_ne!(from_initiator.nonce(), from_responder.nonce());
+
+                // Each receiving chain follows only the peer's sending chain.
+                assert_eq!(
+                    responder.receiver().next_step().expect("step"),
+                    from_initiator
+                );
+                assert_eq!(
+                    initiator.receiver().next_step().expect("step"),
+                    from_responder
+                );
+
+                // Neither direction coincides with the undirected chain.
+                let undirected = shared.next_step().expect("step");
+                assert_ne!(undirected.message_secret(), from_initiator.message_secret());
+                assert_ne!(undirected.message_secret(), from_responder.message_secret());
+            }
+        }
+    }
+
+    #[test]
+    fn duplex_ratchet_roundtrips_through_parts() {
+        let mut duplex = DuplexRatchet::new([1_u8; 32], [2_u8; 16], true, SessionRole::Responder)
+            .expect("duplex");
+        let _ = duplex.sender().next_step().expect("step");
+        let (send, recv) = duplex.into_parts();
+        let (send_state, recv_state) = (send.export_state(), recv.export_state());
+        assert_ne!(send_state.root_key, recv_state.root_key);
+        let mut restored = DuplexRatchet::from_parts(
+            SessionRatchet::from_state(send_state),
+            SessionRatchet::from_state(recv_state),
+        );
+        assert_eq!(restored.sender().message_no(), 1);
+        assert_eq!(restored.receiver().message_no(), 0);
+        assert_eq!(
+            format!("{restored:?}"),
+            "DuplexRatchet { send: SessionRatchet { message_no: 1, strict: true, .. }, \
+             recv: SessionRatchet { message_no: 0, strict: true, .. } }"
+        );
+    }
 
     #[test]
     fn session_debug_reports_only_non_secret_metadata() {

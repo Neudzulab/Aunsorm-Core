@@ -161,12 +161,23 @@ impl Pkcs11Backend {
         Ok(entry.active.kid.clone())
     }
 
-    pub fn rotate_ed25519(
-        &self,
-        key_id: &str,
-        approvals: &crate::approval::ApprovalBundle,
-        strict: bool,
-    ) -> Result<RotationEvent> {
+    /// Returns the approval policy configured for a key.
+    pub fn approvals(&self, key_id: &str) -> Result<Option<ApprovalPolicy>> {
+        let keys = self.keys.lock().map_err(|err| {
+            let io_err = io::Error::other(err.to_string());
+            KmsError::unavailable(BackendKind::Pkcs11, io_err)
+        })?;
+        let entry = keys.get(key_id).ok_or_else(|| KmsError::KeyNotFound {
+            backend: BackendKind::Pkcs11,
+            key_id: key_id.to_string(),
+        })?;
+        Ok(entry.approvals.clone())
+    }
+
+    /// Rotates a key. The caller verifies the approval bundle first, against the fixed
+    /// rotation operation; deriving the signed message from the bundle's own operation
+    /// label let an approval given for any other operation authorise a rotation.
+    pub fn rotate_ed25519(&self, key_id: &str) -> Result<RotationEvent> {
         let mut keys = self.keys.lock().map_err(|err| {
             let io_err = io::Error::other(err.to_string());
             KmsError::unavailable(BackendKind::Pkcs11, io_err)
@@ -175,14 +186,6 @@ impl Pkcs11Backend {
             backend: BackendKind::Pkcs11,
             key_id: key_id.to_string(),
         })?;
-        if let Some(policy) = entry.approvals.clone() {
-            let message = format!("{}:{}", approvals.operation(), key_id).into_bytes();
-            approvals.verify(&message, &policy)?;
-        } else if strict {
-            return Err(KmsError::Approval(format!(
-                "approval policy required for pkcs11 key {key_id}"
-            )));
-        }
         rotate_entry(
             entry,
             key_id,
@@ -293,6 +296,11 @@ fn auto_rotate_if_needed(
     let Some(policy) = entry.policy.clone() else {
         return Ok(());
     };
+    // An expiry on its own does not ask for automatic rotation. Without this the key
+    // was replaced on the first signature after its expiry, with no approval at all.
+    if !policy.auto_rotate() {
+        return Ok(());
+    }
     let now = OffsetDateTime::now_utc();
     if entry
         .active

@@ -32,7 +32,7 @@ pub use kdf::{
     derive_seed64_and_pdk, KdfInfo, KdfPreset, KdfPresetParseError, KdfProfile, SensitiveVec,
 };
 pub use salts::Salts;
-pub use session::{SessionRatchet, SessionRatchetState, StepSecret};
+pub use session::{DuplexRatchet, SessionRatchet, SessionRatchetState, SessionRole, StepSecret};
 pub use transparency::{
     unix_timestamp, KeyTransparencyLog, TransparencyCheckpoint, TransparencyError,
     TransparencyEvent, TransparencyEventKind, TransparencyRecord,

@@ -611,6 +611,130 @@ fn verify_requires_store_when_jti_enforced() {
     assert!(matches!(err, JwtError::MissingJtiStore));
 }
 
+fn sign_raw_ed25519(key: &Ed25519KeyPair, header: &serde_json::Value, claims: &Claims) -> String {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    use ed25519_dalek::Signer as _;
+
+    let encode = |value: Vec<u8>| URL_SAFE_NO_PAD.encode(value);
+    let input = format!(
+        "{}.{}",
+        encode(serde_json::to_vec(header).expect("header")),
+        encode(serde_json::to_vec(claims).expect("claims"))
+    );
+    let signature = key.signing_key().sign(input.as_bytes());
+    format!("{input}.{}", encode(signature.to_bytes().to_vec()))
+}
+
+#[test]
+fn verifier_rejects_critical_header_extensions() {
+    let key = Ed25519KeyPair::generate("kid-crit").expect("key");
+    let mut claims = Claims::new();
+    claims.set_expiration_from_now(Duration::from_secs(60));
+    claims.ensure_jwt_id();
+    let options = VerificationOptions {
+        require_jti: false,
+        ..VerificationOptions::default()
+    };
+    let verifier = JwtVerifier::new([key.public_key()]);
+
+    let plain = json!({"alg": "EdDSA", "typ": "JWT", "kid": "kid-crit"});
+    verifier
+        .verify(&sign_raw_ed25519(&key, &plain, &claims), &options)
+        .expect("token without extensions");
+
+    let critical = json!({
+        "alg": "EdDSA", "typ": "JWT", "kid": "kid-crit",
+        "crit": ["exp-policy"], "exp-policy": "strict",
+    });
+    let err = verifier
+        .verify(&sign_raw_ed25519(&key, &critical, &claims), &options)
+        .expect_err("unknown critical extension");
+    assert!(matches!(err, JwtError::InvalidClaim("crit", _)));
+}
+
+#[test]
+fn verifier_can_require_expiration() {
+    let key = Ed25519KeyPair::generate("kid-exp").expect("key");
+    let signer = JwtSigner::new(key.clone());
+    let mut claims = Claims::new();
+    claims.ensure_jwt_id();
+    let token = signer.sign(&mut claims).expect("jwt");
+    let options = VerificationOptions {
+        require_jti: false,
+        ..VerificationOptions::default()
+    };
+    JwtVerifier::new([key.public_key()])
+        .verify(&token, &options)
+        .expect("compatibility default accepts a token without exp");
+    let err = JwtVerifier::new([key.public_key()])
+        .with_required_expiration()
+        .verify(&token, &options)
+        .expect_err("expiration required");
+    assert!(matches!(err, JwtError::InvalidClaim("exp", _)));
+
+    claims.set_expiration_from_now(Duration::from_secs(60));
+    let token = signer.sign(&mut claims).expect("jwt");
+    JwtVerifier::new([key.public_key()])
+        .with_required_expiration()
+        .verify(&token, &options)
+        .expect("token with exp");
+}
+
+#[test]
+fn jwk_import_rejects_small_order_ed25519_keys() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
+    // The identity point: every (R, S) with R = [S]B verifies under it.
+    let mut identity = [0_u8; 32];
+    identity[0] = 1;
+    let mut jwk = Ed25519KeyPair::generate("kid-weak").expect("key").to_jwk();
+    crate::Ed25519PublicKey::from_jwk(&jwk).expect("ordinary key");
+    jwk.x = URL_SAFE_NO_PAD.encode(identity);
+    let err = crate::Ed25519PublicKey::from_jwk(&jwk).expect_err("weak key");
+    assert!(matches!(err, JwtError::InvalidClaim("x", "weak key")));
+}
+
+#[test]
+fn in_memory_jti_store_reuses_expired_and_bounds_growth() {
+    let store = InMemoryJtiStore::default();
+    let now = SystemTime::now();
+    let past = now - Duration::from_secs(5);
+    let future = now + Duration::from_secs(3600);
+
+    assert!(store
+        .check_and_insert("live", Some(future))
+        .expect("insert"));
+    assert!(!store
+        .check_and_insert("live", Some(future))
+        .expect("replay"));
+    assert!(store.check_and_insert("forever", None).expect("insert"));
+    assert!(!store.check_and_insert("forever", None).expect("replay"));
+    // An expired record no longer blocks its identifier, swept or not.
+    assert!(store.check_and_insert("stale", Some(past)).expect("insert"));
+    assert!(store
+        .check_and_insert("stale", Some(future))
+        .expect("reuse"));
+    assert!(!store
+        .check_and_insert("stale", Some(future))
+        .expect("replay"));
+
+    // Expired identifiers are dropped without an explicit purge.
+    for index in 0..10_000 {
+        assert!(store
+            .check_and_insert(&format!("expired-{index}"), Some(past))
+            .expect("insert"));
+    }
+    let remaining = store.purge_expired(now).expect("purge");
+    assert!(
+        remaining < 2_048,
+        "insert-time sweeps left {remaining} expired records"
+    );
+    assert!(!store
+        .check_and_insert("live", Some(future))
+        .expect("replay"));
+    assert!(!store.check_and_insert("forever", None).expect("replay"));
+}
+
 // --- ML-DSA-65 (FIPS 204) JWS -------------------------------------------------
 
 fn mldsa_claims() -> Claims {

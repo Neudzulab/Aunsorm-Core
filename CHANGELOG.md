@@ -25,8 +25,135 @@ for existing changes and attributions.
   requires the seed, which every Aunsorm service must share);
   `AUNSORM_JWT_MLDSA_KID` names it (default `<kid>-mldsa65`). Both keys are
   recorded in key transparency. Without these variables nothing changes.
+- `aunsorm-core`: `DuplexRatchet` and `SessionRole`. A duplex ratchet derives
+  one chain per direction from the shared root, so two peers never seal the
+  same message number under one key and nonce. `SessionRatchet` is unchanged
+  and remains a one-way chain with a single sender.
+- `aunsorm-jwt`: `JwtVerifier::with_required_expiration` rejects tokens that
+  carry no `exp`. Verifiers that do not opt in behave as before.
 
 ### Changed
 - `aunsorm-jwt`: `JwtSigner::key_pair` returns `Option<&Ed25519KeyPair>`; `Jwk`
   gains `pub_key` (serialized as `pub`, omitted when empty); `crv` and `x` are
   omitted when empty.
+
+### Security
+- `aunsorm-kms`: a local store entry whose `public_key` (active or retained
+  version) is not the key derived from its seed is now a configuration error.
+  It was accepted before and the stated key was published in place of the one
+  the seed signs with.
+- `aunsorm-jwt`: tokens with a `crit` header are rejected (RFC 7515 §4.1.11);
+  Ed25519 signatures are checked with strict verification and small-order
+  keys are refused on JWK import; `InMemoryJtiStore` no longer scans every
+  live identifier on each insert.
+- `aunsorm-packet`: derived packet keys are erased on drop; `Debug` output of
+  `DecryptOk` and `SessionMetadata` no longer contains the plaintext or the
+  secret coordinate.
+- `ed25519-dalek` is built with `zeroize` in every crate that declares it, so
+  signing keys are erased on drop in standalone builds of `aunsorm-jwt`,
+  `aunsorm-acme`, `aunsorm-x509` and `aunsorm-cli` as well.
+- `examples/webtransport_adapter.rs` used one ratchet for both directions,
+  which repeats a key and nonce when both peers send. It now uses
+  `DuplexRatchet`.
+- **Breaking for public clients** — `aunsorm-server`: `client_credentials` is
+  only served to clients that hold a secret (RFC 6749 §4.4). A client without
+  one could ask for a signed token for any subject and any of its roles;
+  `takemdm-auth` is such a client while `AUNSORM_TAKEMDM_CLIENT_SECRET` is
+  unset, and its `admin` role needs no second factor. Set that variable (and
+  the matching secret in TakeMDM) before upgrading, otherwise TakeMDM's
+  service login is refused.
+- `aunsorm-server`: access tokens issued by the server must carry `exp` to be
+  accepted by its own verifiers.
+- `aunsorm-server`: `POST /oauth/revoke` failed for every refresh token on the
+  SQLite ledger because of a malformed query, so revoked refresh tokens stayed
+  usable. Expired refresh tokens are now removed as new ones are stored;
+  before, they were kept until used.
+- `aunsorm-server`: `POST /validate/endpoint` (gateway mode) fetched any URL
+  for unauthenticated callers and returned the response. It now requires a
+  service caller, connects only to public addresses that are pinned for the
+  request, follows no redirects and caps the returned body at 1 MiB.
+- `aunsorm-server`: a second factor is single use and limited to five failed
+  attempts per subject, followed by a lockout that doubles from one minute to
+  one hour (`429`). Pending authorization requests are capped, and `state`,
+  `subject`, `token_type_hint` and the verification contract values are
+  length- and character-checked.
+- `aunsorm-server`: a service token revoked on an instance is refused by that
+  instance's service authentication. It was accepted until it expired.
+- `aunsorm-server` ACME: a certificate carries the names of its order and a
+  fixed server-authentication profile. The subject, key usage, extended key
+  usage and any extra name were copied from the request before, and the
+  validity was whatever the order asked for; it is now at most 90 days with
+  one hour of backdating. The request must list exactly the order's names.
+  Request bodies are capped at 64 KiB and outstanding nonces at 16 384.
+  Identifier ownership is still not validated: do not trust this CA outside a
+  closed deployment.
+- `aunsorm-server`: concurrent appends to the SQLite transparency log could
+  compute the same index, which failed one of them. The read and the insert
+  now share one transaction.
+- `AUNSORM_STRICT` is read the same way everywhere: `1`, `true`, `yes`, `on`
+  enable it; unset, empty, `0`, `false`, `no`, `off` disable it. Any other
+  value stops `aunsorm-server` and `aunsorm-kms` with a configuration error
+  and counts as strict in `aunsorm-pqc`, the CLI and `aunsorm-wasm`. Before,
+  `aunsorm-server` treated every unknown value as off, and the crates
+  disagreed on `yes` and on surrounding whitespace.
+- `aunsorm-server`: in strict mode an unrecognised `SERVICE_MODE` is a
+  configuration error. It selected the router that serves every endpoint.
+- `docker/compose.zasian-stack.yaml`: the unused PostgreSQL service no longer
+  starts by default, has no default password and publishes its port on
+  `127.0.0.1` only. A database created earlier keeps the old password
+  `aunsorm_secret`; change it or remove the volume.
+- `aunsorm-server`: `GET /transparency/tree` returned a fixed tree head
+  (`abc123def456`) and one made-up record, whatever keys the server had
+  published. It now serves the server's key-transparency log.
+- `aunsorm-server`: outside strict mode the server still accepts the
+  development service-client secret and the development TOTP secret of the
+  default admin subject, both of which are part of the public source. It now
+  logs a warning for each at startup; `.env.example` states that production
+  must set `AUNSORM_STRICT=1`.
+- **Behaviour change** — `aunsorm-x509`: every certificate issued with one
+  calibration text carried the same serial number, also under one issuer
+  (RFC 5280 §4.1.2.2 requires them to be unique per issuer). The serial is now
+  derived from the calibration and the certificate's public key.
+  `deterministic_serial_hex` and `deterministic_serial_bytes` are kept but no
+  longer give the serial of a certificate; `certificate_serial_hex` reads it
+  from the certificate, and the CLI's `x509 ca` summaries report that value.
+- `aunsorm-x509`: `verify_certificate_chain` accepted any certificate as an
+  issuer when the signature and names matched, so the holder of an ordinary
+  server certificate could sign a chain for any name. Issuers must now be CAs
+  (`basicConstraints` with `CA:TRUE`, `keyCertSign` when a key usage is
+  present, path length respected). Server certificates state `CA:FALSE`
+  explicitly. Revocation, name constraints and extended key usage are still
+  not evaluated.
+- `aunsorm-cli`, `aunsorm-acme`: private keys, JWT seeds and ACME account
+  keys were written with the default file mode (usually world readable) and
+  through an existing symlink. On Unix they are now written to a new
+  owner-only (`0600`) file that replaces the destination. `-`, `/dev/stdout`
+  and `/dev/fd/N` are written in place.
+- `aunsorm-cli`: two `session encrypt` runs on one state file could seal
+  different messages under the same key and nonce, and a packet was published
+  before the advanced state was saved, so a failed save had the same effect on
+  the next run. Session commands now hold an exclusive lock on
+  `<state>.lock`, and the packet is published only after the state is on
+  disk. Restoring or copying a state file still repeats message numbers.
+- **Behaviour change** — `aunsorm-kms` (GCP, Azure): `base_url` must be
+  `https`; `http` is accepted only for a loopback host outside strict mode.
+  Redirects are not followed. A public key or `kid` that is configured, or
+  was learned on first use, is no longer replaced by what a response claims:
+  a response that disagrees is an error, and a returned signature is verified
+  against the known key before it is handed on. Strict mode requires
+  `public_key` for every GCP key, as it already did for Azure and PKCS#11.
+  An endpoint whose `kid` is not the hex SHA-256 of the key needs that `kid`
+  in the configuration.
+- **Behaviour change** — `aunsorm-kms`: a backup or restore of the local
+  store was approved by the highest threshold out of the union of all keys'
+  signers, so the signers of one key could approve an export that also
+  contained keys whose policies do not list them. Every key's own policy must
+  now be met by the same bundle, for the legacy and the bound operations.
+- `aunsorm-kms` (PKCS#11): the rotation approval was checked against a
+  message built from the bundle's own operation label, so an approval signed
+  for any other operation authorised a rotation. It is now checked against
+  `kms.rotate-ed25519`, as for the local backend. A key whose rotation policy
+  has `auto_rotate: false` is no longer replaced on the first signature after
+  its expiry.
+- `aunsorm-kms`, `aunsorm-mdm`: a rotation period or a timestamp that cannot
+  be represented is a configuration or parse error; it was a panic.

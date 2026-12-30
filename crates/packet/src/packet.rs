@@ -67,7 +67,6 @@ pub struct DecryptParams<'a> {
 }
 
 /// Deşifre çıktısı.
-#[derive(Debug)]
 pub struct DecryptOk {
     pub plaintext: Vec<u8>,
     pub header: Header,
@@ -76,6 +75,21 @@ pub struct DecryptOk {
     pub metadata: SessionMetadata,
     pub transcript: TranscriptHash,
     pub packet_id: PacketId,
+}
+
+/// The recovered plaintext and the secret coordinate never reach a formatter.
+impl fmt::Debug for DecryptOk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DecryptOk")
+            .field("plaintext_len", &self.plaintext.len())
+            .field("header", &self.header)
+            .field("coord_id", &self.coord_id)
+            .field("coord", &"[redacted]")
+            .field("metadata", &self.metadata)
+            .field("transcript", &self.transcript)
+            .field("packet_id", &self.packet_id)
+            .finish()
+    }
 }
 
 /// Deterministik paket tanımlayıcısı.
@@ -872,6 +886,14 @@ mod tests {
 
         let header = peek_header(&encoded).expect("peek");
         assert_eq!(header.calib_id, decrypted.header.calib_id);
+
+        // Formatting the result must not reveal the plaintext or coordinate.
+        let rendered = format!("{decrypted:?}");
+        let secret_bytes = |bytes: &[u8]| format!("{bytes:?}");
+        assert!(rendered.contains("plaintext_len: 12"));
+        assert!(!rendered.contains(&secret_bytes(b"super secret")));
+        assert!(!rendered.contains(&secret_bytes(&decrypted.coord)));
+        assert!(!format!("{:?}", decrypted.metadata).contains(&secret_bytes(&decrypted.coord)));
     }
 
     #[test]

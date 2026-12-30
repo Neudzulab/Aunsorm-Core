@@ -9,6 +9,7 @@ use pmac::{Mac as PmacTrait, Pmac};
 use rand_core::RngCore;
 use sha2::{Digest, Sha256, Sha512};
 use subtle::ConstantTimeEq;
+use zeroize::Zeroize;
 
 #[cfg(feature = "aes-siv")]
 use aes_siv::Aes128SivAead;
@@ -23,6 +24,14 @@ pub struct KeyMaterial {
     pub aead: [u8; 32],
     pub header_mac: [u8; 32],
     pub body_mac: [u8; 32],
+}
+
+impl Drop for KeyMaterial {
+    fn drop(&mut self) {
+        self.aead.zeroize();
+        self.header_mac.zeroize();
+        self.body_mac.zeroize();
+    }
 }
 
 pub fn derive_keys(base: &[u8], label: &str) -> Result<KeyMaterial, PacketError> {
