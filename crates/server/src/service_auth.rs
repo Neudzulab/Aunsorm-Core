@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use crate::error::ApiError;
-use crate::state::{ServerState, DEFAULT_SERVICE_ROLE};
+use crate::state::{ServerState, DEFAULT_SERVICE_ROLE, PLATFORM_CLIENT_ID};
 
 /// Paylaşılan iç gizli başlığı.
 pub const INTERNAL_SECRET_HEADER: &str = "x-aunsorm-internal-secret";
@@ -32,7 +32,7 @@ pub const INTERNAL_SECRET_HEADER: &str = "x-aunsorm-internal-secret";
 const MIN_INTERNAL_SECRET_LEN: usize = 24;
 
 /// Her zaman korunan yol önekleri (`/v1` öneki olsun olmasın).
-const DEFAULT_PROTECTED_PREFIXES: [&str; 13] = [
+const DEFAULT_PROTECTED_PREFIXES: [&str; 15] = [
     "/security/generate-media-token",
     "/sessions",
     "/sfu/context",
@@ -48,9 +48,46 @@ const DEFAULT_PROTECTED_PREFIXES: [&str; 13] = [
     "/id",
     "/random",
     "/oauth/introspect",
+    // Özneyi istemci değil, kullanıcıyı oturum açtırmış güvenilen sunucu beyan eder.
+    "/oauth/begin-auth",
+    // Kimin ne zaman token aldığını gösterir; özne karması tahmin edilen adla eşleşir.
+    "/oauth/transparency",
     // Sunucu, çağıranın verdiği adrese bağlanıp yanıtı geri verir.
     "/validate",
 ];
+
+/// Kimliği doğrulanmış çağıran.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServiceCaller {
+    /// Platformun kendi sunucusu: paylaşılan iç gizi ya da `service-client` hesabını taşır.
+    Platform,
+    /// Kendi gizli anahtarıyla token almış başka bir istemci.
+    Client(String),
+}
+
+impl ServiceCaller {
+    /// Çağıranın `client_id` adına kullanıcı oturumu başlatıp başlatamayacağını döndürür.
+    ///
+    /// Platform sunucusu her istemci için başlatabilir. Diğer istemciler yalnız kendileri
+    /// için başlatabilir; aksi halde bir uygulamanın gizi, başka bir uygulamanın
+    /// kullanıcıları adına token almaya yeterdi.
+    #[must_use]
+    pub fn may_start_sign_in_for(&self, client_id: &str) -> bool {
+        match self {
+            Self::Platform => true,
+            Self::Client(own) => own == client_id,
+        }
+    }
+
+    /// Denetim kaydında kullanılan ad.
+    #[must_use]
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Platform => "platform",
+            Self::Client(client_id) => client_id,
+        }
+    }
+}
 
 /// Servis doğrulama yapılandırması.
 #[derive(Clone, Default)]
@@ -144,15 +181,15 @@ pub fn authorize(
     state: &ServerState,
     headers: &HeaderMap,
     config: &ServiceAuthConfig,
-) -> Result<(), ApiError> {
+) -> Result<ServiceCaller, ApiError> {
     if config.bypass && !state.strict() {
-        return Ok(());
+        return Ok(ServiceCaller::Platform);
     }
 
     if let Some(candidate) = headers.get(INTERNAL_SECRET_HEADER) {
         let candidate = candidate.to_str().unwrap_or_default().trim();
         return match config.internal_secret.as_deref() {
-            Some(expected) if secrets_equal(expected, candidate) => Ok(()),
+            Some(expected) if secrets_equal(expected, candidate) => Ok(ServiceCaller::Platform),
             _ => Err(ApiError::unauthorized("iç servis gizi geçersiz")),
         };
     }
@@ -183,20 +220,27 @@ pub fn authorize(
     let claim = |name: &str| claims.extras.get(name).and_then(Value::as_str);
     let is_service_role = claim("role") == Some(DEFAULT_SERVICE_ROLE);
     let is_client_credentials = claim("grantType") == Some("client_credentials");
-    let is_confidential = claim("clientId")
-        .and_then(|client_id| state.oauth_client(client_id))
-        .is_some_and(|client| client.has_secret());
-    if is_service_role && is_client_credentials && is_confidential {
-        Ok(())
-    } else {
-        Err(ApiError::forbidden("token servis yetkisi taşımıyor"))
+    let confidential_client = claim("clientId").filter(|client_id| {
+        state
+            .oauth_client(client_id)
+            .is_some_and(|client| client.has_secret())
+    });
+    match confidential_client {
+        Some(client_id) if is_service_role && is_client_credentials => {
+            Ok(if client_id == PLATFORM_CLIENT_ID {
+                ServiceCaller::Platform
+            } else {
+                ServiceCaller::Client(client_id.to_owned())
+            })
+        }
+        _ => Err(ApiError::forbidden("token servis yetkisi taşımıyor")),
     }
 }
 
 /// Korunan yollara servis doğrulaması uygulayan ara katman.
 pub async fn require_service_caller(
     State(state): State<Arc<ServerState>>,
-    request: Request<Body>,
+    mut request: Request<Body>,
     next: Next,
 ) -> Response {
     if request.method() == Method::OPTIONS {
@@ -207,7 +251,10 @@ pub async fn require_service_caller(
         return next.run(request).await;
     }
     match authorize(&state, request.headers(), &config) {
-        Ok(()) => next.run(request).await,
+        Ok(caller) => {
+            request.extensions_mut().insert(caller);
+            next.run(request).await
+        }
         Err(err) => {
             tracing::warn!(path = request.uri().path(), "servis doğrulaması reddedildi");
             err.into_response()
@@ -255,6 +302,10 @@ mod tests {
             "/id/generate",
             "/v1/random/number",
             "/oauth/introspect",
+            "/oauth/begin-auth",
+            "/v1/oauth/begin-auth",
+            "/oauth/transparency",
+            "/v1/oauth/transparency",
             "/validate/endpoint",
             "/v1/validate/endpoint",
         ] {

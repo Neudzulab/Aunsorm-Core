@@ -113,6 +113,17 @@ for existing changes and attributions.
   unset, and its `admin` role needs no second factor. Set that variable (and
   the matching secret in TakeMDM) before upgrading, otherwise TakeMDM's
   service login is refused.
+- **Breaking** — `aunsorm-server`: `POST /oauth/begin-auth` requires a service
+  caller (`X-Aunsorm-Internal-Secret`, or the bearer token of a confidential
+  client). The server that signed the user in vouches for `subject`. The
+  internal secret and `service-client` may start a sign-in for every client,
+  any other confidential client only for itself.
+- **Breaking for clients with a secret** — `aunsorm-server`: `POST /oauth/token`
+  asks a client that holds a secret for `client_secret` in the
+  `authorization_code` and `refresh_token` grants too (RFC 6749 §3.2.1). It is
+  checked before the code or the refresh token is used up.
+- **Breaking** — `aunsorm-server`: `GET /oauth/transparency` requires a service
+  caller. Its entries tell when a token was issued to which subject.
 - `aunsorm-server`: access tokens issued by the server must carry `exp` to be
   accepted by its own verifiers.
 - `aunsorm-server`: `POST /oauth/revoke` failed for every refresh token on the

@@ -688,6 +688,10 @@ paths:
       description: |
         Initiates OAuth 2.0 authorization code flow with PKCE.
         Returns authorization code for token exchange.
+
+        Only for a server that has signed the user in itself. It sends
+        `X-Aunsorm-Internal-Secret`, or the bearer token of a confidential
+        client, and vouches for `subject`. Other callers get 401 or 403.
       operationId: beginAuth
       requestBody:
         required: true
@@ -704,6 +708,10 @@ paths:
                   type: string
                   description: OAuth client identifier
                   example: aunsorm-cli
+                subject:
+                  type: string
+                  description: The signed-in user, vouched for by the caller
+                  example: alice
                 code_challenge:
                   type: string
                   description: PKCE code challenge (base64url)
@@ -722,6 +730,10 @@ paths:
                   description: OAuth callback URI
                   example: https://auth-client.aunsorm.local/callback
       responses:
+        '401':
+          description: No valid service credentials
+        '403':
+          description: The caller may not start a sign-in for this client
         '200':
           description: Authorization initiated
           content:
@@ -766,6 +778,11 @@ paths:
                 client_id:
                   type: string
                   example: aunsorm-cli
+                client_secret:
+                  type: string
+                  description: |
+                    Required for clients that hold a secret, in every grant
+                    (RFC 6749 section 3.2.1).
                 code:
                   type: string
                   description: Authorization code from /oauth/begin-auth
@@ -879,7 +896,9 @@ paths:
       tags:
         - OAuth 2.0
       summary: Get transparency logs
-      description: Returns OAuth transaction audit logs
+      description: |
+        Returns OAuth transaction audit logs. Requires a service caller
+        (`X-Aunsorm-Internal-Secret` or a service bearer token).
       operationId: getTransparencyLogs
       responses:
         '200':

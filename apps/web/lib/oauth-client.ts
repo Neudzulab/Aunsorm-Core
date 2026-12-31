@@ -6,6 +6,11 @@
  * authorization-code exchange with CSRF (state) validation.  All random
  * sources, hashing primitives, storage adapters and fetch implementations can
  * be injected which keeps the helpers testable and framework agnostic.
+ *
+ * `/oauth/begin-auth` only answers a server that has signed the user in itself
+ * and proves its own identity.  A browser therefore passes a `baseUrl` (or a
+ * `fetchImpl`) of such a server, which adds the service credentials and sets
+ * `subject` from its own session.
  */
 
 const PKCE_CHARSET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~';

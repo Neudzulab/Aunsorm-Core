@@ -148,7 +148,7 @@ async fn begin_flow(
         payload["scope"] = json!(value);
     }
 
-    let response = post_json(app, "/oauth/begin-auth", payload).await;
+    let response = post_json_as_service(app, "/oauth/begin-auth", payload).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), usize::MAX)
         .await
@@ -164,7 +164,7 @@ async fn begin_flow_error(app: &mut Router, mut payload: Value, expected: Status
     if payload.get("redirect_uri").is_none() {
         payload["redirect_uri"] = json!("https://app.example.com/callback");
     }
-    let response = post_json(app, "/oauth/begin-auth", payload).await;
+    let response = post_json_as_service(app, "/oauth/begin-auth", payload).await;
     assert_eq!(response.status(), expected);
     let body = to_bytes(response.into_body(), usize::MAX)
         .await
@@ -198,8 +198,8 @@ async fn exchange_code_error(app: &mut Router, payload: Value, expected: StatusC
     })
 }
 
-/// Token for the confidential service client. Introspection is only served to service
-/// callers; outside strict mode the client's development secret is in effect.
+/// Token for the confidential service client. Introspection and the start of a sign-in are
+/// only served to service callers; outside strict mode the client's development secret is in effect.
 async fn service_bearer(app: &mut Router) -> String {
     let payload = json!({
         "grant_type": "client_credentials",
@@ -215,25 +215,28 @@ async fn service_bearer(app: &mut Router) -> String {
     token.access_token
 }
 
-async fn introspect_token(app: &mut Router, token: &str) -> IntrospectResponse {
-    let payload = json!({ "token": token });
-    // Without a service caller the endpoint answers 401.
-    let anonymous = post_json(app, "/oauth/introspect", payload.clone()).await;
-    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+async fn post_json_as_service(app: &mut Router, uri: &str, payload: Value) -> Response {
     let bearer = service_bearer(app).await;
-    let response = app
-        .clone()
+    app.clone()
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/oauth/introspect")
+                .uri(uri)
                 .header("content-type", "application/json")
                 .header("authorization", format!("Bearer {bearer}"))
                 .body(Body::from(payload.to_string()))
                 .expect("request"),
         )
         .await
-        .expect("response");
+        .expect("response")
+}
+
+async fn introspect_token(app: &mut Router, token: &str) -> IntrospectResponse {
+    let payload = json!({ "token": token });
+    // Without a service caller the endpoint answers 401.
+    let anonymous = post_json(app, "/oauth/introspect", payload.clone()).await;
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+    let response = post_json_as_service(app, "/oauth/introspect", payload).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), usize::MAX)
         .await

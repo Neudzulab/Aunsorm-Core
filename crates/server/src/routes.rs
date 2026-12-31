@@ -17,7 +17,7 @@ use axum::{
     http::{header, HeaderMap, HeaderValue, Request, StatusCode},
     response::{IntoResponse, Response},
     routing::{delete, get, head, post},
-    Json, Router,
+    Extension, Json, Router,
 };
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -48,6 +48,7 @@ use crate::acme::{
     AcmeProblem, FinalizeOrderOutcome, NewAccountOutcome, NewOrderOutcome, OrderLookupOutcome,
     RevokeCertOutcome,
 };
+use crate::service_auth::ServiceCaller;
 use crate::telemetry::{
     METRIC_ACTIVE_TOKENS, METRIC_MDM_REGISTERED_DEVICES, METRIC_PENDING_AUTH_REQUESTS,
     METRIC_SFU_CONTEXTS,
@@ -291,8 +292,8 @@ use crate::quic::datagram::{AudioPcmDatagram, DatagramChannel, MAX_PAYLOAD_BYTES
 #[cfg(feature = "http3-experimental")]
 use crate::quic::{build_alt_svc_header_value, spawn_http3_poc, ALT_SVC_MAX_AGE};
 use crate::state::{
-    AuditProofDocument, ClockHealthStatus, MfaOutcome, RefreshTokenRecord, ServerState,
-    ANTARYON_CLIENT_ID, ANTARYON_RESERVED_PREFIX, ANTARYON_SUBJECT_PREFIX,
+    AuditProofDocument, ClockHealthStatus, MfaOutcome, OAuthClient, RefreshTokenRecord,
+    ServerState, ANTARYON_CLIENT_ID, ANTARYON_RESERVED_PREFIX, ANTARYON_SUBJECT_PREFIX,
 };
 use crate::transparency::TransparencyEvent as LedgerTransparencyEvent;
 use crate::webhook::ClientContext;
@@ -3613,10 +3614,19 @@ const MAX_OAUTH_STATE_BYTES: usize = 512;
 /// Özne kimliği uzunluk sınırı.
 const MAX_OAUTH_SUBJECT_BYTES: usize = 256;
 
+/// Kullanıcısını kendisi doğrulamış bir sunucu adına yetkilendirme kodu üretir.
+///
+/// Aunsorm kullanıcıyı burada doğrulamaz: `subject` değerine, kimliği `service_auth` ile
+/// doğrulanmış çağıran kefildir. Kod bu yüzden yalnız öyle bir çağırana verilir; ikinci
+/// faktör denemeleri de ancak bu kodla yapılabildiğinden, dışarıdan biri başkasının
+/// hesabını hatalı kodlarla kilitleyemez.
 pub async fn begin_auth(
     State(state): State<Arc<ServerState>>,
+    caller: Option<Extension<ServiceCaller>>,
     Json(payload): Json<OAuthBeginRequest>,
 ) -> Result<Json<OAuthBeginResponse>, ApiError> {
+    let Extension(caller) =
+        caller.ok_or_else(|| ApiError::unauthorized("servis kimlik bilgisi gereklidir"))?;
     if payload.code_challenge_method != "S256" {
         return Err(ApiError::invalid_request(
             "PKCE yöntemi yalnızca S256 desteklenir",
@@ -3635,6 +3645,11 @@ pub async fn begin_auth(
     let client = state
         .oauth_client(client_id)
         .ok_or_else(|| ApiError::invalid_client("client_id kayıtlı değil"))?;
+    if !caller.may_start_sign_in_for(client_id) {
+        return Err(ApiError::forbidden(
+            "çağıran bu client_id için oturum başlatamaz",
+        ));
+    }
 
     let redirect_uri = payload.redirect_uri.trim();
     if redirect_uri.is_empty() {
@@ -3772,7 +3787,10 @@ pub async fn begin_auth(
             "oauth.begin",
             client_id,
             AuditOutcome::Success,
-            format!("oauth://begin?client={client_id}&role={role}"),
+            format!(
+                "oauth://begin?client={client_id}&role={role}&caller={}",
+                caller.label()
+            ),
         )
         .await;
 
@@ -3793,6 +3811,8 @@ pub enum OAuthTokenRequest {
         code: String,
         code_verifier: String,
         client_id: String,
+        #[serde(default)]
+        client_secret: Option<String>,
         redirect_uri: String,
         #[serde(default)]
         mfa_code: Option<String>,
@@ -3801,6 +3821,8 @@ pub enum OAuthTokenRequest {
     RefreshToken {
         refresh_token: String,
         client_id: String,
+        #[serde(default)]
+        client_secret: Option<String>,
         #[serde(default)]
         scope: Option<String>,
     },
@@ -3888,6 +3910,22 @@ pub(crate) fn validate_client_credentials_subject(
     Ok(())
 }
 
+/// RFC 6749 §3.2.1: sırrı olan istemci token ucunda her akışta kendini kanıtlar.
+///
+/// Kod ya da yenileme anahtarı harcanmadan önce çağrılır; yanlış sırla gelen istek
+/// başkasının anahtarını tüketemez.
+fn authenticate_client(client: &OAuthClient, secret: Option<&str>) -> Result<(), ApiError> {
+    if !client.has_secret() {
+        return Ok(());
+    }
+    let secret = secret.ok_or_else(|| ApiError::invalid_client("client_secret gereklidir"))?;
+    if client.verify_secret(secret.trim()) {
+        Ok(())
+    } else {
+        Err(ApiError::invalid_client("client_secret geçersiz"))
+    }
+}
+
 #[allow(clippy::cognitive_complexity)]
 pub async fn exchange_token(
     State(state): State<Arc<ServerState>>,
@@ -3898,6 +3936,7 @@ pub async fn exchange_token(
             code,
             code_verifier,
             client_id,
+            client_secret,
             redirect_uri,
             mfa_code,
         } => {
@@ -3906,6 +3945,11 @@ pub async fn exchange_token(
                     "code_verifier uzunluğu 43 ile 128 karakter arasında olmalıdır",
                 ));
             }
+
+            let client = state
+                .oauth_client(&client_id)
+                .ok_or_else(|| ApiError::invalid_client("client_id kayıtlı değil"))?;
+            authenticate_client(client, client_secret.as_deref())?;
 
             let auth_request = state.consume_auth_request(&code).await.ok_or_else(|| {
                 ApiError::invalid_grant("Yetkilendirme kodu bulunamadı veya süresi doldu")
@@ -4069,12 +4113,7 @@ pub async fn exchange_token(
                     "client_credentials yalnız gizli anahtarlı istemcilerle kullanılabilir",
                 ));
             }
-            let secret = client_secret
-                .as_deref()
-                .ok_or_else(|| ApiError::invalid_client("client_secret gereklidir"))?;
-            if !client.verify_secret(secret.trim()) {
-                return Err(ApiError::invalid_client("client_secret geçersiz"));
-            }
+            authenticate_client(client, client_secret.as_deref())?;
 
             let role = extras
                 .as_ref()
@@ -4220,6 +4259,7 @@ pub async fn exchange_token(
         OAuthTokenRequest::RefreshToken {
             refresh_token,
             client_id,
+            client_secret,
             scope,
         } => {
             let trimmed = refresh_token.trim();
@@ -4230,6 +4270,7 @@ pub async fn exchange_token(
             let client = state
                 .oauth_client(&client_id)
                 .ok_or_else(|| ApiError::invalid_client("client_id kayıtlı değil"))?;
+            authenticate_client(client, client_secret.as_deref())?;
 
             let now = SystemTime::now();
             let record = state
@@ -6882,6 +6923,10 @@ mod versioning_tests {
             .oneshot(
                 axum::http::Request::builder()
                     .uri("/v1/oauth/transparency")
+                    .header(
+                        "x-aunsorm-internal-secret",
+                        "test-internal-secret-0123456789abcdef",
+                    )
                     .body(axum::body::Body::empty())
                     .expect("request is built"),
             )
@@ -7001,6 +7046,10 @@ mod versioning_tests {
             .oneshot(
                 axum::http::Request::builder()
                     .uri("/oauth/transparency")
+                    .header(
+                        "x-aunsorm-internal-secret",
+                        "test-internal-secret-0123456789abcdef",
+                    )
                     .body(axum::body::Body::empty())
                     .expect("request is built"),
             )
@@ -7028,6 +7077,10 @@ mod versioning_tests {
             .oneshot(
                 axum::http::Request::builder()
                     .uri("/oauth/transparency")
+                    .header(
+                        "x-aunsorm-internal-secret",
+                        "test-internal-secret-0123456789abcdef",
+                    )
                     .body(axum::body::Body::empty())
                     .expect("request is built"),
             )
@@ -7045,6 +7098,10 @@ mod versioning_tests {
             .oneshot(
                 axum::http::Request::builder()
                     .uri("/oauth/transparency")
+                    .header(
+                        "x-aunsorm-internal-secret",
+                        "test-internal-secret-0123456789abcdef",
+                    )
                     .header(header::IF_NONE_MATCH, etag)
                     .body(axum::body::Body::empty())
                     .expect("request is built"),

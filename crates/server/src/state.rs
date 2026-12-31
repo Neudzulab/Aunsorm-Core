@@ -59,6 +59,8 @@ const DEFAULT_TOTP_DIGITS: u32 = 6;
 const TOTP_STEP_SECONDS: u64 = 30;
 const DEFAULT_ADMIN_SUBJECT: &str = "alice";
 const DEFAULT_ADMIN_MFA_SECRET_B64: &str = "YWRtaW4tc2hhcmVkLXNlY3JldC1vdHA=";
+/// Platformun kendi sunucularının (ör. MYE) `client_credentials` hesabı.
+pub(crate) const PLATFORM_CLIENT_ID: &str = "service-client";
 pub(crate) const DEFAULT_SERVICE_ROLE: &str = "service";
 /// Antaryon oyun sunucusunun gizli OAuth istemcisi.
 pub(crate) const ANTARYON_CLIENT_ID: &str = "antaryon";
@@ -395,8 +397,7 @@ pub struct AuthRequest {
     pub expires_at: SystemTime,
 }
 
-/// Aynı anda bekleyebilecek yetkilendirme isteği sayısı. `/oauth/begin-auth`
-/// kimlik doğrulaması istemediği için sınırsız büyüme belleği tüketirdi.
+/// Aynı anda bekleyebilecek yetkilendirme isteği sayısı.
 const MAX_PENDING_AUTH_REQUESTS: usize = 10_000;
 
 #[derive(Debug, Default)]
@@ -726,7 +727,7 @@ fn default_oauth_clients(strict: bool) -> HashMap<String, OAuthClient> {
     );
     if let Some(service_secret) = service_secret {
         clients.insert(
-            "service-client".to_string(),
+            PLATFORM_CLIENT_ID.to_string(),
             OAuthClient::new_with_secret(
                 vec![],
                 vec!["introspect".to_string()],

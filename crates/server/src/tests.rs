@@ -1160,6 +1160,7 @@ async fn pkce_flow_succeeds() {
             Request::builder()
                 .method("POST")
                 .uri("/oauth/begin-auth")
+                .header(INTERNAL_SECRET_HEADER, TEST_INTERNAL_SECRET)
                 .header("content-type", "application/json")
                 .body(Body::from(begin_payload.to_string()))
                 .expect("request"),
@@ -1280,6 +1281,7 @@ async fn pkce_flow_succeeds() {
             Request::builder()
                 .method("GET")
                 .uri("/oauth/transparency")
+                .header(INTERNAL_SECRET_HEADER, TEST_INTERNAL_SECRET)
                 .body(Body::empty())
                 .expect("request"),
         )
@@ -1348,6 +1350,7 @@ async fn admin_flow_requires_mfa() {
             Request::builder()
                 .method("POST")
                 .uri("/oauth/begin-auth")
+                .header(INTERNAL_SECRET_HEADER, TEST_INTERNAL_SECRET)
                 .header("content-type", "application/json")
                 .body(Body::from(begin_payload.to_string()))
                 .expect("request"),
@@ -1801,6 +1804,7 @@ async fn oauth_begin_code(app: &Router, code_challenge: &str) -> String {
             Request::builder()
                 .method("POST")
                 .uri("/oauth/begin-auth")
+                .header(INTERNAL_SECRET_HEADER, TEST_INTERNAL_SECRET)
                 .header("content-type", "application/json")
                 .body(Body::from(payload.to_string()))
                 .expect("request"),
@@ -1912,6 +1916,7 @@ async fn reject_non_s256_method() {
             Request::builder()
                 .method("POST")
                 .uri("/oauth/begin-auth")
+                .header(INTERNAL_SECRET_HEADER, TEST_INTERNAL_SECRET)
                 .header("content-type", "application/json")
                 .body(Body::from(begin_payload.to_string()))
                 .expect("request"),
@@ -1941,6 +1946,7 @@ async fn revoke_refresh_token_prevents_reuse() {
             Request::builder()
                 .method("POST")
                 .uri("/oauth/begin-auth")
+                .header(INTERNAL_SECRET_HEADER, TEST_INTERNAL_SECRET)
                 .header("content-type", "application/json")
                 .body(Body::from(begin_payload.to_string()))
                 .expect("request"),
@@ -2073,6 +2079,7 @@ async fn revoke_endpoint_emits_signed_webhook() {
             Request::builder()
                 .method("POST")
                 .uri("/oauth/begin-auth")
+                .header(INTERNAL_SECRET_HEADER, TEST_INTERNAL_SECRET)
                 .header("content-type", "application/json")
                 .body(Body::from(begin_payload.to_string()))
                 .expect("begin request"),
@@ -2234,6 +2241,7 @@ async fn revoke_access_token_includes_client_context() {
             Request::builder()
                 .method("POST")
                 .uri("/oauth/begin-auth")
+                .header(INTERNAL_SECRET_HEADER, TEST_INTERNAL_SECRET)
                 .header("content-type", "application/json")
                 .body(Body::from(begin_payload.to_string()))
                 .expect("begin request"),
@@ -2354,6 +2362,7 @@ async fn revoke_access_token_marks_introspection_inactive() {
             Request::builder()
                 .method("POST")
                 .uri("/oauth/begin-auth")
+                .header(INTERNAL_SECRET_HEADER, TEST_INTERNAL_SECRET)
                 .header("content-type", "application/json")
                 .body(Body::from(begin_payload.to_string()))
                 .expect("request"),
@@ -2561,6 +2570,7 @@ async fn reject_blank_identity_fields() {
                 Request::builder()
                     .method("POST")
                     .uri("/oauth/begin-auth")
+                    .header(INTERNAL_SECRET_HEADER, TEST_INTERNAL_SECRET)
                     .header("content-type", "application/json")
                     .body(Body::from(payload.to_string()))
                     .expect("request"),
@@ -2595,6 +2605,7 @@ async fn reject_unregistered_redirect_uri() {
             Request::builder()
                 .method("POST")
                 .uri("/oauth/begin-auth")
+                .header(INTERNAL_SECRET_HEADER, TEST_INTERNAL_SECRET)
                 .header("content-type", "application/json")
                 .body(Body::from(payload.to_string()))
                 .expect("request"),
@@ -2630,6 +2641,7 @@ async fn reject_scope_outside_registration() {
             Request::builder()
                 .method("POST")
                 .uri("/oauth/begin-auth")
+                .header(INTERNAL_SECRET_HEADER, TEST_INTERNAL_SECRET)
                 .header("content-type", "application/json")
                 .body(Body::from(payload.to_string()))
                 .expect("request"),
@@ -3995,6 +4007,11 @@ async fn protected_endpoints_reject_anonymous_callers() {
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
         assert_eq!(error["error"], "invalid_token", "{uri}");
     }
+    for uri in ["/oauth/transparency", "/v1/oauth/transparency"] {
+        let (status, error) = send_json(&app, "GET", uri, None, &[]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
+        assert_eq!(error["error"], "invalid_token", "{uri}");
+    }
 }
 
 #[tokio::test]
@@ -4423,6 +4440,54 @@ async fn client_credentials_is_refused_for_clients_without_a_secret() {
         assert_eq!(body["error"], "invalid_client", "{client_id}");
         assert!(body.get("access_token").is_none(), "{client_id}");
     }
+}
+
+#[tokio::test]
+async fn a_client_with_a_secret_proves_it_in_every_grant() {
+    // RFC 6749 §3.2.1. Sır eksik ya da yanlışken yenileme anahtarı harcanmaz.
+    let state = setup_state();
+    let app = build_router(&state);
+    let post = |body: Value| send_json(&app, "POST", "/oauth/token", Some(body), &[]);
+    let (status, body) = post(json!({
+        "grant_type": "client_credentials",
+        "client_id": "service-client",
+        "client_secret": "aunsorm-service-secret"
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let refresh = body["refreshToken"].as_str().expect("refresh").to_owned();
+
+    for secret in [Value::Null, json!("wrong")] {
+        let (status, body) = post(json!({
+            "grant_type": "refresh_token",
+            "client_id": "service-client",
+            "client_secret": secret,
+            "refresh_token": refresh
+        }))
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{secret}");
+        assert_eq!(body["error"], "invalid_client", "{secret}");
+        let (status, body) = post(json!({
+            "grant_type": "authorization_code",
+            "client_id": "service-client",
+            "client_secret": secret,
+            "code": "any",
+            "code_verifier": "a".repeat(43),
+            "redirect_uri": "https://app.example.com/callback"
+        }))
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{secret}");
+        assert_eq!(body["error"], "invalid_client", "{secret}");
+    }
+
+    let (status, body) = post(json!({
+        "grant_type": "refresh_token",
+        "client_id": "service-client",
+        "client_secret": "aunsorm-service-secret",
+        "refresh_token": refresh
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }
 
 #[tokio::test]
@@ -4912,6 +4977,107 @@ async fn mfa_codes_are_single_use_and_guessing_locks_the_subject() {
     }
 }
 
+/// The subject of a sign-in is vouched for by the caller, so only a trusted server may
+/// start one.
+#[tokio::test]
+async fn only_a_trusted_server_starts_a_sign_in() {
+    let state = setup_state();
+    let app = build_router(&state);
+    let code_verifier = "trusted-server-code-verifier-000000000000000000000000000";
+    let body = |client_id: &str, redirect_uri: &str| {
+        json!({
+            "subject": "alice",
+            "client_id": client_id,
+            "redirect_uri": redirect_uri,
+            "code_challenge": URL_SAFE_NO_PAD.encode(Sha256::digest(code_verifier.as_bytes())),
+            "code_challenge_method": "S256"
+        })
+    };
+    let demo = body("demo-client", "https://app.example.com/callback");
+
+    let user_token = {
+        let (status, begin) = send_json(
+            &app,
+            "POST",
+            "/oauth/begin-auth",
+            Some(demo.clone()),
+            &[(INTERNAL_SECRET_HEADER, TEST_INTERNAL_SECRET)],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, token) = send_json(
+            &app,
+            "POST",
+            "/oauth/token",
+            Some(json!({
+                "grant_type": "authorization_code",
+                "code": begin["code"],
+                "code_verifier": code_verifier,
+                "client_id": "demo-client",
+                "redirect_uri": "https://app.example.com/callback",
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        format!("Bearer {}", token["access_token"].as_str().expect("token"))
+    };
+
+    for path in ["/oauth/begin-auth", "/v1/oauth/begin-auth"] {
+        // No credentials, a wrong secret, and a signed-in user's own token.
+        for (headers, expected) in [
+            (vec![], StatusCode::UNAUTHORIZED),
+            (
+                vec![(INTERNAL_SECRET_HEADER, "wrong-secret-wrong-secret-wrong")],
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                vec![("authorization", user_token.as_str())],
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            let (status, answer) =
+                send_json(&app, "POST", path, Some(demo.clone()), &headers).await;
+            assert_eq!(status, expected, "{path}");
+            assert!(answer.get("code").is_none(), "{path}");
+        }
+    }
+
+    let (status, token) = send_json(
+        &app,
+        "POST",
+        "/oauth/token",
+        Some(json!({
+            "grant_type": "client_credentials",
+            "client_id": "service-client",
+            "client_secret": "aunsorm-service-secret",
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let service = format!("Bearer {}", token["access_token"].as_str().expect("token"));
+    let (status, _) = send_json(
+        &app,
+        "POST",
+        "/oauth/begin-auth",
+        Some(demo),
+        &[("authorization", service.as_str())],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[test]
+fn a_client_vouches_only_for_its_own_users() {
+    use crate::service_auth::ServiceCaller;
+
+    let client = ServiceCaller::Client("takemdm-auth".to_owned());
+    assert!(client.may_start_sign_in_for("takemdm-auth"));
+    assert!(!client.may_start_sign_in_for("demo-client"));
+    assert!(ServiceCaller::Platform.may_start_sign_in_for("takemdm-auth"));
+}
+
 #[tokio::test]
 async fn token_endpoint_reports_mfa_lockout() {
     let state = setup_state();
@@ -4936,7 +5102,7 @@ async fn token_endpoint_reports_mfa_lockout() {
                 "code_challenge": code_challenge,
                 "code_challenge_method": "S256"
             })),
-            &[],
+            &[(INTERNAL_SECRET_HEADER, TEST_INTERNAL_SECRET)],
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -4965,6 +5131,7 @@ async fn token_endpoint_reports_mfa_lockout() {
 async fn begin_auth_bounds_caller_supplied_values() {
     let state = setup_state();
     let app = build_router(&state);
+    let trusted = [(INTERNAL_SECRET_HEADER, TEST_INTERNAL_SECRET)];
     let code_challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(b"bounded-values-verifier"));
     let base = json!({
         "subject": "alice",
@@ -4976,17 +5143,31 @@ async fn begin_auth_bounds_caller_supplied_values() {
 
     let mut long_state = base.clone();
     long_state["state"] = json!("s".repeat(513));
-    let (status, _) = send_json(&app, "POST", "/oauth/begin-auth", Some(long_state), &[]).await;
+    let (status, _) = send_json(
+        &app,
+        "POST",
+        "/oauth/begin-auth",
+        Some(long_state),
+        &trusted,
+    )
+    .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
     let mut long_subject = base.clone();
     long_subject["subject"] = json!("a".repeat(257));
-    let (status, _) = send_json(&app, "POST", "/oauth/begin-auth", Some(long_subject), &[]).await;
+    let (status, _) = send_json(
+        &app,
+        "POST",
+        "/oauth/begin-auth",
+        Some(long_subject),
+        &trusted,
+    )
+    .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
     let mut accepted = base;
     accepted["state"] = json!("s".repeat(512));
-    let (status, _) = send_json(&app, "POST", "/oauth/begin-auth", Some(accepted), &[]).await;
+    let (status, _) = send_json(&app, "POST", "/oauth/begin-auth", Some(accepted), &trusted).await;
     assert_eq!(status, StatusCode::OK);
 }
 

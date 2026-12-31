@@ -11,9 +11,10 @@ JWT katmanı Ed25519 (`EdDSA`) ve `ML-DSA-65` imzalı token üretimi ve doğrula
 ### Authorization Code (PKCE) akışı
 
 ```bash
-# 1. Yetkilendirme başlat
+# 1. Yetkilendirme başlat. Kullanıcıyı oturum açtırmış sunucu çağırır; tarayıcıdan çağrılmaz.
 curl -X POST http://${HOST:-localhost}:50011/oauth/begin-auth \
   -H "Content-Type: application/json" \
+  -H "X-Aunsorm-Internal-Secret: $AUNSORM_INTERNAL_SECRET" \
   -d '{"grant_type":"authorization_code","subject":"alice","client_id":"demo-client","redirect_uri":"https://app.example.com/callback","code_challenge":"<S256_challenge>","code_challenge_method":"S256"}'
 
 # 2. Token al
